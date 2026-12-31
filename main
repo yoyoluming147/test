@@ -1,0 +1,506 @@
+import copy
+from logger import getlogger
+import os
+import random
+import string
+import nni
+import numpy as np
+import torch
+import torch.nn as nn
+from data.data import load_data
+from model.llm import GPT2,Pangu,Transformer
+from model.model import STALLM
+from model.layers import FusionMLPHourly, FusionMLPDaily
+from physical_layers.physical_model import create_model
+from utils.argsinit import InitArgs
+from utils.metrics import cal_metrics, calculate_mape
+from utils.utils import get_time_str,check_dir,draw_loss_line,get_randmask
+import pickle
+from utils.args_tools import save_args
+import json
+from utils.loss_functions import *
+
+# 固定种子，保证实验的可复现性
+def seed_everything(seed=11):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+seed_used = 2000
+seed_everything(seed_used)
+
+used_device = "gpu"
+
+if used_device == "gpu":
+    torch.cuda.set_device(0)
+else:
+    import torch_npu
+    import transfer_to_npu
+    device = torch.device('npu')
+    torch.npu.set_device(0)
+
+random_str = lambda : ''.join(random.sample(string.ascii_letters + string.digits, 6))
+
+
+def TrainEpoch(loader, model, optim, loss_fn,  prompt_prefix, scaler, data_type, physical, fusion_model, need_step : bool):
+    if need_step:
+        model.train()
+    else :
+        model.eval()
+        
+    loss_item = 0
+    count = 0   
+    physical_model = None
+    
+    for input, target, physical_x, physical_y, hydropower_x, hydrology_x, level_x, rainfall_x, rainfall_y, grid_data_x_list, grid_data_x_list_ec, timestamp, cond_mask, ob_mask, hourly_cldas_x, hourly_x, hourly_te in loader:  
+        B,T,N,F = input.shape
+        if args.trainset_dynamic_missing and need_step:
+            cond_mask = get_randmask(cond_mask,0,0.1)
+
+        input = torch.where(cond_mask==0,0,input)
+        intervalflow = input.clone()
+        input = input.permute(0,2,1,3).contiguous().view(B,N,-1)
+        hydropower_x = hydropower_x.permute(0,2,1,3).contiguous().view(hydropower_x.shape[0],hydropower_x.shape[2],-1)
+        hydrology_x = hydrology_x.permute(0,2,1,3).contiguous().view(hydrology_x.shape[0],hydrology_x.shape[2],-1)
+        level_x = level_x.permute(0,2,1,3).contiguous().view(level_x.shape[0],level_x.shape[2],-1)
+        rainfall_x = rainfall_x.permute(0,2,1,3).contiguous().view(rainfall_x.shape[0],rainfall_x.shape[2],-1)
+        rainfall_y = rainfall_y.permute(0,2,1,3).contiguous().view(rainfall_y.shape[0],rainfall_y.shape[2],-1)
+        if hourly_x is not None:
+            hourly_x = hourly_x.permute(0,2,1,3).contiguous().view(B,N,-1).cuda()
+            hourly_te = hourly_te.cuda()
+
+        grid_feature_x = []
+        grid_tp_x = []
+        for i, item in enumerate(grid_data_x_list):
+            if i % 2 == 0:
+                grid_feature_x.append(item.cuda())
+            else:
+                grid_tp_x.append(item.cuda())
+
+        grid_feature_x_ec = []
+        grid_tp_x_ec = []
+        for i, item in enumerate(grid_data_x_list_ec):
+            if i % 2 == 0:
+                grid_feature_x_ec.append(item.cuda())
+            else:
+                grid_tp_x_ec.append(item.cuda())
+
+        intervalflow = [intervalflow[:,:,i,:].unsqueeze(2) for i in range(intervalflow.shape[2])]
+
+        predict,other_loss = model(input,hydropower_x, hydrology_x,level_x,rainfall_x,rainfall_y,grid_feature_x, grid_tp_x,intervalflow,grid_feature_x_ec, grid_tp_x_ec, timestamp,prompt_prefix,cond_mask, hourly_cldas_x, hourly_x, hourly_te)
+
+        predict = predict.view(B,N,-1,args.output_dim).permute(0,2,1,3).contiguous()
+        predict = scaler.inverse_transform(predict)
+        if physical:
+            ## 机理模型
+            physical_x = physical_x.to(input.device)
+            physical_y = physical_y.to(input.device)
+            
+            physical_model = create_model((physical_x.shape[1], physical_x.shape[2]), data_type, seed=200, num_filters=8, model_type='physical').cuda()
+            physical_output = physical_model(physical_x, physical_y)
+
+            physical_output = physical_output.to(dtype = predict.dtype)
+            predict = fusion_model(predict, physical_output)
+        else:
+            physical_model = None
+        # print(physical_model)
+
+        if args.task != 'prediction':
+            cond_mask = torch.concat((cond_mask,torch.zeros(B,ob_mask.shape[1]-cond_mask.shape[1],N,F).cuda()),dim=1)
+            eval_mask = (ob_mask - cond_mask).bool()[...,:args.output_dim]
+        else:
+            eval_mask = ob_mask[:,-args.predict_len:].bool()[...,:args.output_dim]
+        
+        loss = loss_fn(predict[eval_mask],target[eval_mask])
+
+        loss_item += loss.item()
+        count += 1
+
+        if need_step:
+
+            optim.zero_grad()
+
+            L = loss
+
+            for l in other_loss:
+                L += l
+                
+            L.backward()
+
+            optim.step()
+
+    if count:
+        loss_item /= count
+
+    return loss_item, physical_model
+
+def TestEpoch(loader, model,  prompt_prefix, data_type, physical, fusion_model, scaler, test_time=None, save=False):
+    
+
+    with torch.no_grad():
+        model.eval()
+        targets = []
+        predicts = []
+        eval_masks = []
+
+        for input, target, physical_x, physical_y, hydropower_x, hydrology_x, level_x, rainfall_x, rainfall_y, grid_data_x_list, grid_data_x_list_ec, timestamp, cond_mask, ob_mask, hourly_cldas_x, hourly_x, hourly_te in loader:
+            B,T,N,F = input.shape
+
+
+            input = torch.where(cond_mask==0,0,input)
+            intervalflow = input.clone()
+            input = input.permute(0,2,1,3).contiguous().view(B,N,-1)
+            hydropower_x = hydropower_x.permute(0,2,1,3).contiguous().view(hydropower_x.shape[0],hydropower_x.shape[2],-1)
+            hydrology_x = hydrology_x.permute(0,2,1,3).contiguous().view(hydrology_x.shape[0],hydrology_x.shape[2],-1)
+            level_x = level_x.permute(0,2,1,3).contiguous().view(level_x.shape[0],level_x.shape[2],-1)
+            rainfall_x = rainfall_x.permute(0,2,1,3).contiguous().view(rainfall_x.shape[0],rainfall_x.shape[2],-1)
+            rainfall_y = rainfall_y.permute(0,2,1,3).contiguous().view(rainfall_y.shape[0],rainfall_y.shape[2],-1)
+            if hourly_x is not None:
+                hourly_x = hourly_x.permute(0,2,1,3).contiguous().view(B,N,-1).cuda()
+                hourly_te = hourly_te.cuda()
+
+            grid_feature_x = []
+            grid_tp_x = []
+            for i, item in enumerate(grid_data_x_list):
+                if i % 2 == 0:
+                    grid_feature_x.append(item.cuda())
+                else:
+                    grid_tp_x.append(item.cuda())
+            
+            grid_feature_x_ec = []
+            grid_tp_x_ec = []
+            for i, item in enumerate(grid_data_x_list_ec):
+                if i % 2 == 0:
+                    grid_feature_x_ec.append(item.cuda())
+                else:
+                    grid_tp_x_ec.append(item.cuda())
+
+            intervalflow = [intervalflow[:,:,i,:].unsqueeze(2) for i in range(intervalflow.shape[2])]
+
+            predict,_ = model(input,hydropower_x,hydrology_x,level_x,rainfall_x,rainfall_y,grid_feature_x, grid_tp_x,intervalflow,grid_feature_x_ec, grid_tp_x_ec,timestamp,prompt_prefix,cond_mask, hourly_cldas_x, hourly_x, hourly_te)
+
+            predict = predict.view(B,N,-1,args.output_dim).permute(0,2,1,3).contiguous()
+
+            if physical:
+                ## 机理模型
+                predict = scaler.inverse_transform(predict)
+                physical_x = physical_x.to(input.device)
+                physical_y = physical_y.to(input.device)
+                
+                physical_model = create_model((physical_x.shape[1], physical_x.shape[2]), data_type, seed=200, num_filters=8, model_type='physical').cuda()
+                physical_output = physical_model(physical_x, physical_y)
+                
+                physical_output = physical_output.to(dtype = predict.dtype)
+                predict = fusion_model(predict, physical_output)
+
+
+            if args.task != 'prediction':
+                cond_mask = torch.concat((cond_mask,torch.zeros(B,ob_mask.shape[1]-cond_mask.shape[1],N,F).cuda()),dim=1)
+                eval_mask = (ob_mask - cond_mask).bool()[...,:args.output_dim]
+            else:
+                eval_mask = ob_mask[:,-args.predict_len:].bool()[...,:args.output_dim]
+
+            targets.append(target.detach())
+            predicts.append(predict.detach())
+            eval_masks.append(eval_mask.detach())
+
+        targets = torch.concat(targets,dim = 0)
+        predicts = torch.concat(predicts,dim = 0)
+        eval_masks = torch.concat(eval_masks,dim = 0)
+
+        if not physical:
+            predicts = scaler.inverse_transform(predicts)
+
+        mae_recon, mae_pred = None, None
+        rmse_recon, rmse_pred = None, None
+        mape_recon, mape_pred = None, None
+
+        if args.task in ['all','imputation']:
+            eval_mask = eval_masks[:,:args.sample_len]
+            mae_recon, rmse_recon, mape_recon, mape_recon_10, mape_recon_20 = cal_metrics(predicts=predicts[:,:args.sample_len],targets=targets[:,:args.sample_len],eval_mask=eval_mask)
+        
+        if args.task in ['all','prediction']:
+            eval_mask = eval_masks[:,-args.predict_len:]
+            mae_pred, rmse_pred, mape_pred, mape_pred_10, mape_pred_20 = cal_metrics(predicts=predicts[:,:args.sample_len],targets=targets[:,:args.sample_len],eval_mask=eval_mask)
+
+    mape_df = calculate_mape(predicts.cpu().numpy(), targets.cpu().numpy())
+
+    if save:
+        np.savez(os.path.join(LOG_DIR,'test.npz'),targets=targets.cpu().numpy(),predicts=predicts.cpu().numpy(),time=test_time)
+        # np.savez(os.path.join(LOG_DIR,'test.npz'),targets=targets.cpu().numpy(),predicts=predicts.cpu().numpy(),mask=eval_masks.cpu().numpy())
+
+    return mae_recon, rmse_recon, mape_recon, mae_pred, rmse_pred, mape_pred, mape_pred_10, mape_pred_20, mape_df
+
+
+
+def Train(args, mylogger, model, prompt_prefix, scaler, fusion_model, test_time):
+
+    patience_count = 0
+
+    max_epoch = args.epoch
+
+    if args.zero_shot:
+        max_epoch = 0
+
+    lr = args.lr
+    val_epoch = args.val_epoch
+    test_epoch = args.test_epoch
+
+    if used_device == "gpu":
+        optim = torch.optim.AdamW([
+        {'params': (p for name, p in model.named_parameters() if ('bias' not in name) and p.requires_grad), 'weight_decay': args.weight_decay},
+        {'params': (p for name, p in model.named_parameters() if ('bias' in name) and p.requires_grad)}
+        ],lr=lr)
+    else:
+        optim = torch_npu.optim.NpuFusedAdamW([
+        {'params': (p for name, p in model.named_parameters() if ('bias' not in name) and p.requires_grad), 'weight_decay': args.weight_decay},
+        {'params': (p for name, p in model.named_parameters() if ('bias' in name) and p.requires_grad)}
+        ],lr=lr)
+
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optim, mode='min', factor=0.1, patience=5,min_lr=1e-7)
+
+    # loss_fn = torch.nn.L1Loss()
+    if args.loss == "hydro":
+        loss_fn = SingleChannelHydroLoss()
+    elif args.loss == "wmae":
+        loss_fn = WeightedMAELoss()
+    elif args.loss == "wmape":
+        loss_fn = WeightedMAPELoss()
+    elif args.loss == "wape":
+        loss_fn = WAPELoss()
+    elif args.loss == "mape":
+        loss_fn = MaskedLoss_MAPE(threshold=args.peak_threshold)
+    elif args.loss == "smoothl1":
+        loss_fn = MaskedSmoothL1Loss(threshold=args.peak_threshold, peak_weight=args.peak_weight)
+    elif args.loss == "focal":
+        loss_fn = MaskedFocalLoss(threshold=args.peak_threshold, peak_weight=args.peak_weight)
+    elif args.loss == "mae":
+        loss_fn = MaskedLoss_MAE(threshold=args.peak_threshold)
+    elif args.loss == "mape_origin":
+        loss_fn = MaskedLoss_MAPE_origin()
+    else:
+        loss_fn = SingleChannelTweedieLoss()
+
+    if args.peak_loss == "flood_aware":
+        loss_fn = FloodAwareLoss(loss_fn, peak_threshold=args.peak_threshold, peak_weight=args.peak_weight)
+    elif args.peak_loss == "focal":
+        peak_fn = MaskedFocalLoss(threshold=args.peak_threshold, peak_weight=args.peak_weight)
+        loss_fn = CombinedLoss(loss_fn, peak_fn, peak_weight=1.0)
+    elif args.peak_loss == "smoothl1":
+        peak_fn = MaskedSmoothL1Loss(threshold=args.peak_threshold, peak_weight=args.peak_weight)
+        loss_fn = CombinedLoss(loss_fn, peak_fn, peak_weight=1.0)
+    elif args.peak_loss == "mae":
+        peak_fn = MaskedLoss_MAE(threshold=args.peak_threshold)
+        loss_fn = CombinedLoss(loss_fn, peak_fn, peak_weight=args.peak_weight)
+    elif args.peak_loss == "mape":
+        peak_fn = MaskedLoss_MAPE(threshold=args.peak_threshold)
+        loss_fn = CombinedLoss(loss_fn, peak_fn, peak_weight=args.peak_weight)
+
+    best_loss = 1e9
+    best_model = copy.deepcopy(model.grad_state_dict())
+    best_fusion_model = copy.deepcopy(fusion_model.grad_state_dict())
+    best_physical_model = None
+    train_loss_line = {'x':[],'y':[]}
+    val_loss_line = {'x':[],'y':[]}
+
+    for epoch in range(max_epoch):
+
+        train_loss, physical_model = TrainEpoch(train_loader,model,optim,loss_fn,prompt_prefix,scaler, args.data_type, args.physical, fusion_model, need_step=True)
+
+        if physical_model and best_physical_model is None:
+           best_physical_model = copy.deepcopy(physical_model.grad_state_dict())
+
+        train_loss_line['x'].append(epoch)
+        train_loss_line['y'].append(train_loss)
+
+        mylogger.info(f"epoch {epoch} train_loss:{train_loss}")
+
+        if epoch % val_epoch == 0:
+
+            val_loss, _ = TrainEpoch(val_loader,model,optim,loss_fn,prompt_prefix, scaler, args.data_type, args.physical, fusion_model, need_step=False)
+            val_loss_line['x'].append(epoch)
+            val_loss_line['y'].append(val_loss)
+
+            if val_loss < best_loss :
+                patience_count = 0
+                best_loss = val_loss
+                best_model = copy.deepcopy(model.grad_state_dict())
+                best_fusion_model = copy.deepcopy(fusion_model.grad_state_dict())
+                if args.physical:
+                    best_physical_model = copy.deepcopy(physical_model.grad_state_dict())
+            else :
+                patience_count += 1
+            
+            if args.nni:
+                nni.report_intermediate_result(val_loss)
+            mylogger.info(f"[Validation] epoch {epoch} val_loss:{val_loss}")
+            scheduler.step(val_loss)
+
+        if epoch % test_epoch == 0:
+
+            mae_recon, rmse_recon, mape_recon, mae_pred, rmse_pred, mape_pred, mape_pred_10, mape_pred_20, mape_df = TestEpoch(test_loader,model,prompt_prefix, args.data_type, args.physical, fusion_model, scaler=scaler)
+
+            if args.task in ['all','imputation']:
+            
+                mylogger.info(f"[Test][imputation] epoch {epoch} mae:{mae_recon} rmse:{rmse_recon} mape:{mape_recon}")
+            
+            if args.task in ['all','prediction']:
+            
+                mylogger.info(f"[Test][prediction] epoch {epoch} mae:{mae_pred} rmse:{rmse_pred} mape_10:{mape_pred_10}")
+        
+        mylogger.info(f"[Scheduler] epoch {epoch} lr:{optim.param_groups[0]['lr']}")
+        
+
+        if patience_count >= args.patience:
+                mylogger.info('early stop')
+                break
+        
+    if args.nni:
+        nni.report_final_result(best_loss)
+
+    
+    model.load_state_dict(best_model, strict=False)
+    fusion_model.load_state_dict(best_fusion_model, strict=False) 
+    if args.physical:
+        physical_model.load_state_dict(best_physical_model, strict=False)
+    else:
+        physical_model = None
+    mae_recon, rmse_recon, mape_recon, mae_pred, rmse_pred, mape_pred, mape_pred_10, mape_pred_20, mape_df = TestEpoch(test_loader,model,prompt_prefix, args.data_type, args.physical, fusion_model, scaler, test_time, save=args.save_result)
+
+    if args.task in ['all','imputation']:
+    
+        mylogger.info(f"[Test][imputation] best model mae:{mae_recon} rmse:{rmse_recon} mape:{mape_recon}")
+    
+    if args.task in ['all','prediction']:
+    
+        mylogger.info(f"[Test][prediction] best model mae:{mae_pred} rmse:{rmse_pred} mape_10:{mape_pred_10}")   
+        mylogger.info(f"[Test][prediction] best model mape_df:\n{mape_df}")
+
+    draw_loss_line(train_loss_line,val_loss_line,os.path.join(LOG_DIR,'loss.png'))
+    return  model, fusion_model, physical_model
+    
+def getllm(args):
+    if args.model == 'gpt2':
+        basemodel = GPT2(args.pretrain_folder_path, args.causal, args.lora, args.ln_grad, args.llm_layers)
+    elif args.model == 'Pangu':
+        basemodel = Pangu(args.pretrain_folder_path, args.causal, args.lora, args.ln_grad, args.llm_layers)
+    elif args.model == 'transformer':
+        basemodel = Transformer(args.causal, args.lora, args.ln_grad, args.llm_layers)
+    return basemodel
+
+if __name__ == '__main__':
+    
+    args = InitArgs()
+    args.grid_feature_dim_kv = len(args.ERA5_index)
+    args.grid_feature_dim_kv_ec = len(args.EC_index)
+    print(args)
+
+    output_len = args.predict_len
+    window_size = args.sample_len + args.predict_len
+    if args.task == 'all':
+        output_len += args.sample_len
+    elif args.task == 'imputation':
+        output_len = args.sample_len
+        window_size -= args.predict_len
+
+    if args.nni:
+        params = nni.get_next_parameter()
+        args.time_token_dim = params['time_token_dim']
+        args.node_emb_dim = params['node_emb_dim']
+        args.trunc_k = params['trunc_k']
+
+    basemodel = getllm(args)
+    print("----------------------------开始加载数据----------------------")
+    dataprovider, train_loader, val_loader, test_loader, scaler, node_num, features, adj_mx, distance_mx, ec_sample_len, test_time = load_data(args)
+    args.ec_sample_len = ec_sample_len
+    print("----------------------------加载数据成功----------------------")
+    prompt_prefix = None
+    if not args.prompt_prefix is None:
+        prompt_prefix = args.prompt_prefix
+
+        tokenizer = basemodel.gettokenizer()
+
+        prompt_prefix = tokenizer(prompt_prefix, 
+                        return_tensors="pt", return_attention_mask=False)
+        prompt_prefix = prompt_prefix['input_ids'].cuda().view(-1,1)
+
+    fixed_str = "runpf_forecast"
+    current_time = get_time_str()
+    LOG_DIR = os.path.join(args.log_root,f'{current_time}_{args.desc}_{fixed_str}')
+
+    check_dir(LOG_DIR,mkdir=True)
+
+    logpath = os.path.join(LOG_DIR,f'experiments.log')
+    modelpath = os.path.join(LOG_DIR,f'{current_time}_{args.desc}.pth')
+    physical_model_path = os.path.join(LOG_DIR,f'{current_time}_physical_model.pth')
+    fusion_model_path = os.path.join(LOG_DIR,f'{current_time}_fusion_model.pth')
+    dataprovider_path = os.path.join(LOG_DIR,f'{current_time}_dataprovider.pkl')
+    args_path = os.path.join(LOG_DIR,f'{current_time}_args.json')
+    config_path = os.path.join(LOG_DIR,f'congfig.json')
+
+    mylogger = getlogger(logpath)
+
+    mylogger.info(args)
+    print("----------------------------开始初始化模型----------------------")
+    model = STALLM(args=args, data_provider=dataprovider, basemodel=basemodel, adj_mx=adj_mx, dis_mx=distance_mx).cuda()
+    print("----------------------------初始化模型成功----------------------")
+
+    if args.data_type == 'hourly':
+        fusion_model = FusionMLPHourly().cuda()  #  MLP融合
+    elif args.data_type == 'daily':
+        fusion_model = FusionMLPDaily().cuda()  #  MLP融合
+    else:
+        raise Exception('data_type error!')
+
+    if args.from_pretrained_model == "":
+        args.from_pretrained_model = None
+    if not args.from_pretrained_model is None:
+        model.load(args.from_pretrained_model)
+    
+    if args.zero_shot and args.from_pretrained_model is None:
+        mylogger.info(f'Please specify pretrained model when test zero-shot')
+        exit()
+    
+    
+
+    mylogger.info(model)
+    total_params, total_trainable_params = model.params_num()
+    mylogger.info(f'total_params:{total_params}    total_trainable_params:{total_trainable_params}')
+
+    mylogger.info(model.grad_state_dict().keys())
+    print("----------------------------开始训练模型----------------------")
+    model, fusion_model, physical_model = Train(args,mylogger,model,prompt_prefix,scaler, fusion_model, test_time)
+    print("----------------------------训练模型成功----------------------")
+
+    print("----------------------------开始保存模型和参数----------------------")
+    #保存主模型
+    #不使用这个model.save(modelpath)
+    torch.save(model.state_dict(), modelpath)
+    #保存机理融合模型
+    if args.physical:
+        torch.save(physical_model, physical_model_path)
+        torch.save(fusion_model, fusion_model_path)
+    #保存dataprovider
+    dataprovider.clear_data()
+    with open(dataprovider_path, 'wb') as file:
+         pickle.dump(dataprovider, file)
+    #保存args
+    save_args(args, args_path)
+    #保存上述路径到config.json
+    config_dict = {"args_path": args_path,
+    "dataprovider_path": dataprovider_path,
+    "physical_model_path" : physical_model_path,
+    "fusion_model_path" : fusion_model_path,
+    "modelpath":modelpath
+    }
+    try:
+        with open(config_path, 'w', encoding='utf-8') as file:
+        # ensure_ascii=False 确保中文等非ASCII字符能正确显示
+        # indent=4 让输出的JSON格式化，更易读
+            json.dump(config_dict, file, ensure_ascii=False, indent=4)
+            print(f"输出文件的路径已成功保存为 {config_path}")
+    except Exception as e:
+        print(f"保存文件时出错: {e}")
+    print("----------------------------保存模型和参数成功----------------------")
