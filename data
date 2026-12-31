@@ -1,0 +1,55 @@
+import torch
+import torch.utils.data
+from data.dataprovider import HydropowerProvider
+
+
+data_dict = {
+    'Hydropower':HydropowerProvider,
+    }
+
+
+def data_loader(dataset, batch_size, shuffle=True, drop_last=True):
+    dataloader = torch.utils.data.DataLoader(dataset, batch_size=batch_size,
+                                             shuffle=shuffle, drop_last=drop_last)
+    return dataloader
+
+
+def load_data(args):
+
+    dataset=args.dataset
+    batch_size=args.batch_size
+
+    dataprovider = data_dict[dataset](args)
+
+    train_set, val_set, test_set, test_time = dataprovider.getdataset()
+
+    if dataprovider.flood_sampler is not None:
+        train_loader = torch.utils.data.DataLoader(
+            train_set, batch_size=batch_size,
+            sampler=dataprovider.flood_sampler, drop_last=True)
+    else:
+        train_loader = data_loader(train_set, batch_size=batch_size)
+
+    val_loader = data_loader(val_set, batch_size=batch_size)
+
+    test_loader = data_loader(test_set, batch_size=batch_size, shuffle=False, drop_last=False)
+
+
+    scaler = dataprovider.scaler
+    node_num, features = dataprovider.node_num, dataprovider.features
+
+    adj_mx, distance_mx = dataprovider.getadj()
+
+    return dataprovider, train_loader, val_loader, test_loader,\
+           scaler,  node_num, features , \
+           adj_mx, distance_mx, dataprovider.ec_sample_len, test_time
+
+
+def load_inference_data(args, scaler):
+
+    dataset=args.dataset
+    dataprovider = data_dict[dataset](args)
+    inference_set= dataprovider.get_inference_dataset(scaler)
+    loader = data_loader(inference_set, batch_size=len(inference_set), shuffle=False, drop_last=False)
+
+    return loader
