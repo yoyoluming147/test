@@ -1,0 +1,138 @@
+from data.data import load_inference_data
+from  utils.args_tools import load_args
+import numpy as np
+import torch
+import torch.nn as nn
+from model.model import STALLM
+from model.llm import GPT2,Pangu
+import pickle
+from utils.argsinit import InitArgs
+import json
+from data.scaler import StandardScaler, Station_StandardScaler, MinMaxScaler
+import os
+
+
+def getllm(arg):
+    if arg.model == 'gpt2':
+        old_basemodel = GPT2(arg.pretrain_folder_path, arg.causal, arg.lora, arg.ln_grad, arg.llm_layers)
+    elif arg.model == 'Pangu':
+        old_basemodel = Pangu(arg.pretrain_folder_path, arg.causal, arg.lora, arg.ln_grad, arg.llm_layers)
+    return old_basemodel
+
+
+device_num = 4
+used_device = "npu"
+if used_device == "gpu":
+    torch.cuda.set_device(device_num)
+    device = torch.device(f'cuda:{device_num}') 
+else:
+    import torch_npu
+    import transfer_to_npu
+    device = torch.device('npu')
+    torch.npu.set_device(0)
+
+
+config_path = "congfig.json" # config.json在训练结束后会在logs文件夹下自动生成，需要手动指定该文件的路径
+with open(config_path, 'r') as f:
+    config_dict = json.load(f)
+
+model_path = config_dict["modelpath"]
+args_path = config_dict["args_path"]
+physical_model_path = config_dict["physical_model_path"]
+fusion_model_path = config_dict["fusion_model_path"]
+dataprovider_path = config_dict["dataprovider_path"]
+#加载args
+args = load_args(args_path)
+#加载basemodel
+basemodel = getllm(args)
+#加载dataprovider
+with open(dataprovider_path, 'rb') as file:
+    train_dataprovider = pickle.load(file)
+#加载scaler
+scaler_train = train_dataprovider.scaler
+mean, std = scaler_train.mean, scaler_train.std
+mean = torch.tensor(mean)
+std = torch.tensor(std)
+if args.node_normalize:
+    scaler = Station_StandardScaler(mean, std)
+else:
+    scaler = StandardScaler(mean, std)
+
+#加载adj_mx
+adj_mx, distance_mx = train_dataprovider.getadj()
+#加载主模型
+print("【【【---------------------------------------------------------开始加载模型-----------------------------------------------------")
+model = STALLM(args=args, data_provider=train_dataprovider, basemodel=basemodel, adj_mx=adj_mx, dis_mx=distance_mx).cuda()
+state_dict = torch.load(model_path, map_location=torch.device("cuda"))  
+model.load_state_dict(state_dict)
+model.eval()
+#加载机理融合模型
+if args.physical:
+    physical_model = torch.load(physical_model_path, weights_only=False)
+    fusion_model = torch.load(fusion_model_path, weights_only=False)
+#加载prompt_prefix
+prompt_prefix = None
+if not args.prompt_prefix is None:
+    prompt_prefix = args.prompt_prefix
+    tokenizer = basemodel.gettokenizer()
+    prompt_prefix = tokenizer(prompt_prefix, 
+                        return_tensors="pt", return_attention_mask=False)
+    prompt_prefix = prompt_prefix['input_ids'].cuda().view(-1,1)
+print("---------------------------------------------------------加载模型成功-----------------------------------------------------】】】")
+args.predict_len = 0
+args.train_ratio = 1
+args.val_ratio = 0
+args_inference = InitArgs()
+args.data_path = args_inference.data_path
+args.adj_filename = args_inference.adj_filename
+args.batch_size = 200
+
+print("【【【--------------------------------------------------------开始加载推理数据-----------------------------------------------------")
+loader = load_inference_data(args, scaler, used_all=False)
+print("---------------------------------------------------------加载推理数据成功-----------------------------------------------------】】】")
+print("【【【---------------------------------------------------------开始推理-----------------------------------------------------")
+for input, target, physical_x, physical_y, hydropower_x, hydrology_x, level_x, grid_data_x_list, grid_data_x_list_ec, timestamp, cond_mask, ob_mask in loader:
+    B,T,N,F = input.shape
+    input = torch.where(cond_mask==0,0,input)
+    intervalflow = input.clone()
+    input = input.permute(0,2,1,3).contiguous().view(B,N,-1)
+    hydropower_x = hydropower_x.permute(0,2,1,3).contiguous().view(hydropower_x.shape[0],hydropower_x.shape[2],-1)
+    hydrology_x = hydrology_x.permute(0,2,1,3).contiguous().view(hydrology_x.shape[0],hydrology_x.shape[2],-1)
+    level_x = level_x.permute(0,2,1,3).contiguous().view(level_x.shape[0],level_x.shape[2],-1)
+
+    grid_feature_x = []
+    grid_tp_x = []
+    for i, item in enumerate(grid_data_x_list):
+        if i % 2 == 0:
+            grid_feature_x.append(item.cuda())
+        else:
+            grid_tp_x.append(item.cuda())
+            
+    grid_feature_x_ec = []
+    grid_tp_x_ec = []
+    for i, item in enumerate(grid_data_x_list_ec):
+        if i % 2 == 0:
+            grid_feature_x_ec.append(item.cuda())
+        else:
+            grid_tp_x_ec.append(item.cuda())
+
+    intervalflow = [intervalflow[:,:,i,:].unsqueeze(2) for i in range(intervalflow.shape[2])]
+
+    predict,_ = model(input,hydropower_x,hydrology_x,level_x,grid_feature_x, grid_tp_x,intervalflow,grid_feature_x_ec, grid_tp_x_ec,timestamp,prompt_prefix,cond_mask)
+
+    predict = predict.view(B,N,-1,args.output_dim).permute(0,2,1,3).contiguous()
+    predict = scaler.inverse_transform(predict)
+    if args.physical:
+        physical_x = physical_x.to(input.device)
+        physical_y = physical_y.to(input.device)
+        physical_output = physical_model(physical_x, physical_y)
+        physical_output = physical_output.to(dtype = predict.dtype)
+        predict = fusion_model(predict, physical_output)
+
+
+print(f"---------------------------------------------------------推理结束,输出形状为{predict.shape}-----------------------------------------------------】】】")
+dir_path = os.path.dirname(model_path)
+output_path = os.path.join(dir_path, "inference_output.npz")
+numpy_array = predict.detach().cpu().numpy()
+np.savez(output_path, data=numpy_array)
+print(f"推理结果保存到{output_path}")
