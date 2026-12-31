@@ -1,0 +1,169 @@
+import numpy as np
+from tqdm import trange
+
+
+# Hodrick-Prescott滤波：将时间序列分解为趋势成分和周期成分
+def hp_filter(x, lamb=1600):  # lamb越大，趋势越平滑
+    x = np.asarray(x)
+    T = len(x)
+    I = np.eye(T)
+    D = np.zeros((T-2, T))
+
+    for i in range(T-2):
+        D[i, i] = 1
+        D[i, i+1] = -2
+        D[i, i+2] = 1
+
+    A = I + lamb * D.T @ D
+    trend = np.linalg.solve(A, x)
+    return trend
+
+
+def hp_filter_segment_with_mass_correction(segment, lamb):
+    trend = hp_filter(segment, lamb)
+    correction = (np.sum(segment) - np.sum(trend)) / len(segment)
+    return trend + correction
+
+
+def smooth_hp_trend_mass_preserved_full(y, segment_len=24, overlap=4, lamb=1e5):
+    y = np.asarray(y)
+    N = len(y)
+    step = segment_len - overlap
+    trend_sum = np.zeros(N)
+
+    for start in trange(0, N - segment_len + 1, step):
+        end = start + segment_len
+        segment = y[start:end]
+        trend = hp_filter_segment_with_mass_correction(segment, lamb)
+        trend_sum[start:end] += trend
+
+    return trend_sum
+
+
+# 第二阶段处理
+def second_stage_data_process(processed_data_standard, ratio=1.2):
+    smoothed_data = processed_data_standard.copy()
+    num_days = len(processed_data_standard) // 24
+    
+    # 首先确保每天的总流量与原始数据相同
+    for i in range(num_days):
+        start_idx = i * 24
+        end_idx = start_idx + 24
+        original_sum = np.sum(processed_data_standard[start_idx:end_idx])
+        smoothed_sum = np.sum(smoothed_data[start_idx:end_idx])
+        correction = (original_sum - smoothed_sum) / 24
+        smoothed_data[start_idx:end_idx] += correction
+    
+    # 使用滑动窗口平滑处理，同时保持每天的总流量不变
+    window_size = 24  # 12小时的滑动窗口
+    half_window = window_size // 2
+    
+    # 创建权重数组，中心权重高，边缘权重低
+    weights = np.hanning(window_size)
+    weights /= np.sum(weights) # 归一化
+    
+    # 扩展数据边界以处理边缘效应
+    padded_data = np.pad(smoothed_data, (half_window, half_window), 'reflect')
+    
+    # 应用加权滑动平均
+    for i in range(len(smoothed_data)):
+        window = padded_data[i:i+window_size]
+        smoothed_data[i] = np.sum(window * weights)
+    
+    # 再次确保每天的总流量与原始数据相同
+    for i in range(num_days):
+        start_idx = i * 24
+        end_idx = start_idx + 24
+        original_sum = np.sum(processed_data_standard[start_idx:end_idx])
+        smoothed_sum = np.sum(smoothed_data[start_idx:end_idx])
+        correction = (original_sum - smoothed_sum) / 24
+        smoothed_data[start_idx:end_idx] += correction
+    
+    # 处理日间连接处的平滑过渡
+    for i in range(num_days - 1):
+        end_idx = (i + 1) * 24
+        start_idx = end_idx - 6  # 使用最后6小时进行过渡处理
+        
+        # 计算过渡段的平均值
+        transition_avg = np.mean(smoothed_data[start_idx:end_idx+6])
+        
+        # 应用渐变过渡
+        transition_weights = np.linspace(0, 1, 12)
+        for j in range(6):
+            smoothed_data[end_idx - 6 + j] = (1 - transition_weights[j]) * smoothed_data[end_idx - 6 + j] + transition_weights[j] * transition_avg
+            smoothed_data[end_idx + j] = (1 - transition_weights[j]) * smoothed_data[end_idx + j] + transition_weights[j] * transition_avg
+    
+    # 最终确保每天的总流量与原始数据相同
+    for i in range(num_days):
+        start_idx = i * 24
+        end_idx = start_idx + 24
+        original_sum = np.sum(processed_data_standard[start_idx:end_idx])
+        smoothed_sum = np.sum(smoothed_data[start_idx:end_idx])
+        correction = (original_sum - smoothed_sum) / 24
+        smoothed_data[start_idx:end_idx] += correction
+    
+    return smoothed_data
+
+
+# 第三阶段：多项式拟合平滑
+def third_stage_polynomial_smoothing(smoothed_data, degree=3, window_size=24):
+    """
+    使用滑动窗口多项式拟合进一步平滑数据
+    """
+    num_points = len(smoothed_data)
+    result = np.zeros_like(smoothed_data)
+    half_window = window_size // 2
+    
+    for i in range(num_points):
+        # 确定窗口范围，处理边界情况
+        start = max(0, i - half_window)
+        end = min(num_points, i + half_window + 1)
+        
+        # 创建时间轴（相对位置）
+        x = np.arange(start, end) - i
+        y = smoothed_data[start:end]
+        
+        # 多项式拟合
+        coeffs = np.polyfit(x, y, degree)
+        result[i] = np.polyval(coeffs, 0)
+    
+    # 保持日总量不变
+    num_days = len(smoothed_data) // 24
+    for i in range(num_days):
+        start_idx = i * 24
+        end_idx = start_idx + 24
+        original_sum = np.sum(smoothed_data[start_idx:end_idx])
+        smoothed_sum = np.sum(result[start_idx:end_idx])
+        correction = (original_sum - smoothed_sum) / 24
+        result[start_idx:end_idx] += correction
+    
+    return result
+
+
+def smooth_process(data, idx):
+    target_data = data[:, idx, 0]
+
+    # 第一阶段处理
+    processed_data_standard = smooth_hp_trend_mass_preserved_full(target_data, overlap=0, lamb=1600)
+
+    # 第二阶段处理（多次滤波处理）
+    smoothed_data = processed_data_standard.copy()
+    for i in range(10):
+        smoothed_data = second_stage_data_process(smoothed_data, 1.2)
+    
+    # 第三阶段处理（多项式拟合）
+    smoothed_data = third_stage_polynomial_smoothing(smoothed_data, degree=3, window_size=24)
+
+    return smoothed_data
+
+
+def smooth_process_summary(data):
+    processed_data = []
+    for j in range(data.shape[1]):
+        processed_data.append(smooth_process(data, j))
+
+    processed_data = np.stack(processed_data, 1)[...,None]
+
+    return processed_data
+
+
