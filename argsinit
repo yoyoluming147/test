@@ -1,0 +1,188 @@
+import argparse
+
+
+def AddModelArgs(parser):
+
+    parser.add_argument("--lora",action="store_true", help="whether use lora fine-tunning")
+
+    parser.add_argument("--prompt_pool",action="store_true")
+
+    parser.add_argument("--ln_grad",action="store_true", help="whether to calculate gradient of LayerNorm ")
+
+    parser.add_argument("--causal", default=0, type=int,
+                            help="LLM causal attention")
+    
+    parser.add_argument("--prompt_prefix", default=None ,type=str, help="whether use prompt or not")
+
+
+    parser.add_argument("--node_embedding", action="store_true")
+
+    parser.add_argument("--time_token", action="store_true")
+
+
+    parser.add_argument("--model", default="gpt2" ,type=str)
+
+    parser.add_argument("--pretrain_folder_path", default=None, type=str)
+
+    parser.add_argument("--llm_layers", default=3, type=int)
+
+    parser.add_argument("--dropout", default=0.05, type=float)
+
+    parser.add_argument("--trunc_k", default=64, type=int)
+
+    parser.add_argument("--t_dim", default=64, type=int)
+
+    parser.add_argument("--node_emb_dim", default=64, type=int)
+
+    parser.add_argument("--sandglassAttn", action="store_true")
+    parser.add_argument("--wo_conloss" , action="store_true")
+    parser.add_argument("--sag_dim", default=128, type=int)
+    parser.add_argument("--sag_tokens", default=128, type=int)
+
+    parser.add_argument("--grid_model_dim", default=128, type=int)
+    parser.add_argument("--grid_mlp_hidden", default=128, type=int)
+
+
+def AddDataArgs(parser):
+
+    parser.add_argument("--dataset" ,default="Hydropower", type=str)
+
+    parser.add_argument("--data_path" , nargs='+', type=str)
+
+    parser.add_argument("--adj_filename" , nargs='+', default=None , type=str)
+
+    parser.add_argument("--sample_len", default=12, type=int)
+
+    parser.add_argument("--ec_sample_len", default=11, type=int)  # EC 0.5=11   EC 0.1=10
+
+    parser.add_argument("--predict_len", default=12, type=int)
+
+    parser.add_argument("--train_ratio", default=0.8, type=float)
+
+    parser.add_argument("--val_ratio", default=0.1, type=float)
+
+    parser.add_argument("--input_dim", default=1, type=int)
+
+    parser.add_argument("--output_dim", default=1, type=int)
+
+    parser.add_argument("--grid_feature_dim_q", default=1, type=int)
+
+    parser.add_argument("--grid_feature_dim_kv", default=4, type=int)  # ERA5 feature number
+
+    parser.add_argument("--grid_feature_dim_intervalflow", default=1, type=int)
+    
+    parser.add_argument("--grid_feature_dim_kv_ec", default=4, type=int)  # EC feature number
+
+    parser.add_argument("--data_type", default='daily', type=str)  # daily or hourly
+
+    parser.add_argument("--smooth", default=0, type=int)  # 是否要对数据进行日均流量不变做平滑，用于小时级数据
+
+    parser.add_argument("--hydropower", default=0, type=int)  # 是否加入水电站空间嵌入
+    
+    parser.add_argument("--hydropology", default=0, type=int)  # 是否加入水文站空间嵌入
+
+    parser.add_argument("--level", default=0, type=int)  # 是否加入水位站空间嵌入
+    
+    parser.add_argument("--physical", default=0, type=int)  # 是否要进行机理融合
+
+    parser.add_argument("--ERA5_runoff", default=0, type=int)  # ERA5产流
+
+    parser.add_argument("--EC_runoff", default=0, type=int)  # EC产流
+
+    parser.add_argument("--node_normalize", default=0, type=int)  # 分站点归一化
+
+    parser.add_argument("--token_rearrange", default=0, type=int)  # token重排
+
+    parser.add_argument("--rainfall", default=0, type=int)  # 是否加入雨量嵌入
+
+    parser.add_argument("--flood_date_file", default=None, type=str)  # 洪水日期文件路径
+
+    parser.add_argument("--flood_oversample", default=0.0, type=float)  # 洪水样本过采样权重(0=不启用, 5.0=洪水样本权重5倍)
+
+    parser.add_argument("--loss", default="tweedie", type=str, choices=["tweedie", "hydro", "wmae", "wmape", "wape", "smoothl1", "focal", "mae", "mape", "mape_origin"])  # 基础损失函数
+
+    parser.add_argument("--peak_loss", default="none", type=str, choices=["none", "flood_aware", "focal", "smoothl1", "mae", "mape"])  # 峰值损失类型
+
+    parser.add_argument("--peak_threshold", default=100.0, type=float)  # 峰值阈值
+
+    parser.add_argument("--peak_weight", default=3.0, type=float)  # 峰值损失权重
+
+    
+    parser.add_argument("--EC_index", nargs='+', type=int, help='一个或多个索引')  # 要使用的EC特征的索引
+    
+    parser.add_argument("--ERA5_index", nargs='+', type=int, help='一个或多个索引')  #  要使用的ERA5特征的索引
+
+    # ---- 小时级CLDAS实时气象辅助输入 ----
+    parser.add_argument("--use_hourly_cldas", default=0, type=int,
+                        help="启用小时级CLDAS作为辅助输入(预测当天0-7点实时气象)")
+    parser.add_argument("--hourly_cldas_start", default=0, type=int,
+                        help="CLDAS窗口起始(小时), 相对于预测当天0:00, 默认0")
+    parser.add_argument("--hourly_cldas_end", default=8, type=int,
+                        help="CLDAS窗口结束(小时), 相对于预测当天0:00, 默认8")
+    parser.add_argument("--hourly_cldas_path", default="/home/maoganquan/wujiang_data/hourly_data", type=str,
+                        help="小时级CLDAS数据目录")
+
+    # ---- 小时级区间流量(昨日最后N小时)辅助输入 ----
+    parser.add_argument("--hourly_flow", default=0, type=int,
+                        help="是否加入小时级区间流量(昨日最后N小时), 1=启用")
+    parser.add_argument("--hourly_flow_path", default=None, type=str,
+                        help="小时级区间流量数据路径(流量-小时级.npz)")
+    parser.add_argument("--hourly_sample_len", default=8, type=int,
+                        help="小时级数据取前N小时(默认8)")
+
+
+def AddTrainArgs(parser):
+
+    parser.add_argument("--lr", default=0.00001, type=float)
+
+    parser.add_argument("--lr_decay", default=0.99, type=float)
+
+    parser.add_argument("--weight_decay", default=0, type=float)
+
+    parser.add_argument("--batch_size", default=4, type=int)
+
+    parser.add_argument("--epoch", default=500, type=int)
+
+    parser.add_argument("--val_epoch", default=1, type=int)
+
+    parser.add_argument("--test_epoch", default=1, type=int)
+
+    parser.add_argument("--patience", default=10, type=int)
+
+
+def InitArgs():
+    parser = argparse.ArgumentParser()
+    #log后缀
+    parser.add_argument("--desc", default='phi2_s_token', type=str,
+                            help="description")
+    
+    parser.add_argument("--log_root", default='../logs', type=str,
+                            help="Log root directory")
+    
+    parser.add_argument("--from_pretrained_model" , default=None ,type=str)
+
+    parser.add_argument("--zero_shot" , action="store_true")
+
+    parser.add_argument("--nni" , action="store_true")
+
+    parser.add_argument("--save_result" , action="store_true")
+
+    parser.add_argument("--few_shot" , default=1, type=float)
+
+    parser.add_argument("--node_shuffle_seed" , default=None, type=int)
+
+    parser.add_argument("--trainset_dynamic_missing" , action="store_true")
+
+    parser.add_argument("--task" , default='prediction' ,choices=['prediction','imputation','all'],type=str)
+    
+    parser.add_argument("--target_strategy" , default='random' ,choices=['random','hybrid'],type=str)
+
+    AddDataArgs(parser)
+
+    AddModelArgs(parser)
+
+    AddTrainArgs(parser)
+
+    args = parser.parse_args()
+
+    return args
