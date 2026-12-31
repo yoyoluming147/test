@@ -1,0 +1,78 @@
+import torch
+
+class StandardScaler():
+    def __init__(self, mean, std):
+        self.mean = mean
+        self.std = std
+
+    def transform(self, data):
+        dim = data.shape[-1]
+        data = torch.concat([(data[...,i:i+1] - self.mean[i]) / self.std[i] for i in range(dim)],dim=-1)
+
+        return data
+
+    def inverse_transform(self, data):
+        dim = data.shape[-1]
+        data = torch.concat([(data[...,i:i+1] * self.std[i]) + self.mean[i] for i in range(dim)],dim=-1)
+        return data
+
+class MinMaxScaler():
+    def __init__(self, min,max):
+
+        self._min = min
+        self._max = max
+
+    def transform(self, data):
+        data = 1. * (data - self._min)/(self._max - self._min)
+        data = data * 2. - 1.
+        return data
+
+    def inverse_transform(self, data):
+        dim = data.shape[-1]
+        data = (data + 1.) / 2.
+        data = 1. * data * (self._max[...,:dim] - self._min[...,:dim]) + self._min[...,:dim]
+        return data
+    
+
+class Station_StandardScaler:
+    def __init__(self, mean=None, std=None):
+        self.mean = mean
+        self.std = std
+
+    def transform(self, data):
+        """
+        使用每个站点的均值和标准差对数据进行标准化
+        :param data: 输入数据，形状为 (N, T, S, F)，S 为站点数量
+        :return: 标准化后的数据
+        """
+        if self.mean is None or self.std is None:
+            raise ValueError("请先调用 fit 方法计算均值和标准差")
+        num_sites = data.shape[2]
+
+        transformed_data = []
+        for site in range(num_sites):
+            site_data = data[:, :,site, :]
+            site_mean = self.mean[site].unsqueeze(0).unsqueeze(0)
+            site_std = self.std[site].unsqueeze(0).unsqueeze(0)
+            site_transformed = (site_data - site_mean) / site_std
+            transformed_data.append(site_transformed.unsqueeze(2))
+        return torch.cat(transformed_data, dim=2)
+
+
+    def inverse_transform(self, data):
+        """
+        对标准化后的数据进行反标准化
+        :param data: 标准化后的数据，形状为 (N, T, S, F)，S 为站点数量
+        :return: 反标准化后的数据
+        """
+        if self.mean is None or self.std is None:
+            raise ValueError("请先调用 fit 方法计算均值和标准差")
+        num_sites = data.shape[2]
+        inverse_transformed_data = []
+        for site in range(num_sites):
+            site_data = data[:, :, site, :]
+            site_mean = self.mean[site].unsqueeze(0).unsqueeze(0)
+            site_std = self.std[site].unsqueeze(0).unsqueeze(0)
+            site_inverse_transformed = site_data * site_std + site_mean
+            inverse_transformed_data.append(site_inverse_transformed.unsqueeze(2))
+        return torch.cat(inverse_transformed_data, dim=2)
