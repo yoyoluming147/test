@@ -1,0 +1,25 @@
+import numpy as np
+
+
+def find_common_time_range_simple(time_arrays):
+    """
+    假设一定有公共时间的版本
+    """
+    common_times = time_arrays[0]
+    mint, maxt= str(np.min(common_times)), str(np.max(common_times))
+    if len(time_arrays) > 1:
+        for arr in time_arrays[1:]:
+            mint1, maxt1= str(np.min(arr)), str(np.max(arr)) 
+            mint = max(mint,mint1)
+            maxt= min(maxt,maxt1)
+    maxt = np.datetime64(maxt) + np.timedelta64(1, 'D')
+    maxt=str(maxt)
+    mint, maxt = mint[:10], maxt[:10]
+    return mint,maxt
+
+def get_mask_data(data,time_data,start_time,end_time):
+    se_time = np.array([start_time, end_time], dtype=time_data.dtype)
+    start_time, end_time = se_time[0], se_time[1]
+    mask = (time_data >= start_time) & (time_data < end_time)
+    filtered_data = data[mask]
+    return filtered_data
