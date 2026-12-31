@@ -1,0 +1,78 @@
+import numpy as np
+import pandas as pd
+import torch
+
+
+def get_freq(time_data):
+    time_use = pd.to_datetime(pd.Series(time_data[0:2]))
+    start_time = time_use.dt.strftime('%Y%m%d %H:%M:%S')[0]
+    freq = int(time_use.diff().dt.total_seconds()[1])
+    if freq % (60*60*24) == 0:
+        freq = f'{freq // (60*60*24)}d'
+    elif freq % (60*60) == 0:
+        freq = f'{freq // (60*60)}h'
+    elif freq % 60 == 0:
+        freq = f'{freq // 60}min'
+
+    return start_time, freq
+
+
+def generatetimestamp(start, periods, freq):
+
+    time = pd.date_range(start=start,periods=periods,freq=freq)
+
+    month = np.reshape(time.month, (-1, 1))
+    dayofmonth = np.reshape(time.day, (-1, 1))
+    dayofweek = np.reshape(time.weekday, (-1, 1))
+    hour = np.reshape(time.hour, (-1, 1))
+    minute = np.reshape(time.minute, (-1, 1))
+
+    timestamp = np.concatenate((month, dayofmonth, dayofweek, hour, minute), -1)
+    timestamp = torch.tensor(timestamp)
+
+    return timestamp
+
+
+def generate_sample_by_sliding_window(data, sample_len, step=1):
+
+    sample = []
+
+    for i in range(0, data.shape[0] - sample_len+1, step):
+        # sample.append(data[None, i:i+sample_len])
+        sample.append(torch.unsqueeze(data[i:i+sample_len] , 0))
+    
+    if (data.shape[0] - sample_len) % step !=0 :
+        sample.append(torch.unsqueeze(data[-sample_len:] , 0))
+
+    sample = torch.concat(sample,dim=0)
+
+    return sample
+
+
+# 计算每个站点的均值
+def calculate_mean_std(data, data_mask):
+    means = []
+    stds = []
+    for site_idx in range(data.shape[1]):  # 遍历10个站点
+        # 提取当前站点的数据和掩码
+        site_data = data[:, site_idx, :]  # 形状: (time_steps, 4)
+        site_mask = data_mask[:, site_idx, :]  # 形状: (time_steps, 4)
+        
+        # 应用掩码并计算统计量
+        scaler_data = site_data[site_mask]  # 一维张量
+        
+        if scaler_data.numel() > 0:
+            site_mean = torch.mean(scaler_data)
+            site_std = torch.std(scaler_data)
+        else:
+            site_mean = torch.tensor(float('nan'))
+            site_std = torch.tensor(float('nan'))
+        
+        means.append(site_mean)
+        stds.append(site_std)
+
+    # 转换为张量（形状: (10,)）
+    means = torch.stack(means)
+    stds = torch.stack(stds)
+
+    return means, stds
