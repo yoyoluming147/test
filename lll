@@ -1,0 +1,55 @@
+import os
+import numpy as np
+
+
+base_path = '/home/maoganquan/wujiang_data/hourly_data'
+save_path = '/home/maoganquan/wujiang_data/hourly_data/2016-2026_total_area_weighted.npz'
+
+# 日级CLDAS站点顺序(无东六索)
+daily_basin_order = ['东索','乌格构','大格','大花水上游','思沙','构思','洪家渡上游','洪引东','索乌']
+cldas_feat_indices = [i for i in range(16)]
+
+# 加载三期数据 (2016-2020, 2021-2025, 2026)
+all_data = []
+all_time = []
+for subdir in ['CLDAS_流域平均_2016-2020', 'CLDAS_流域平均_2021-2025', 'CLDAS_流域平均_2026']:
+    fpath = os.path.join(base_path, subdir, 'total_area_weighted.npz')
+    if not os.path.exists(fpath):
+        print(f"[HourlyCLDAS] 警告: 文件不存在 {fpath}, 跳过")
+        continue
+    npz = np.load(fpath, allow_pickle=True)
+    data = npz['data']      # (T_hours, 10, n_vars)
+    time = npz['time']      # (T_hours,)
+    name_list = [str(n) for n in npz['name_list']]
+    variables = [str(v) for v in npz['variables']]
+    # print(name_list)
+    # 动态查找降水索引(各期变量排列不同: 2016-2020/2026 在16, 2021-2025 在32)
+    tp_idx = variables.index('NRT_precip1h')
+    period_indices = cldas_feat_indices + [tp_idx]
+    data = data[:, :, period_indices]  # (T_hours, 10, 8)
+    all_data.append(data)
+    all_time.append(time)
+    variables_final = npz['variables'][period_indices]
+    print(f"[HourlyCLDAS] 加载 {subdir}: data={data.shape}, time={time[0]}~{time[-1]}, precip_idx={tp_idx}")
+
+if not all_data:
+    raise FileNotFoundError(f"在 {base_path} 下未找到CLDAS数据文件")
+
+# 拼接(已选好变量, 维度一致)
+hourly_data = np.concatenate(all_data, axis=0)  # (T_total, 10, 8)
+hourly_time = np.concatenate(all_time, axis=0)   # (T_total,)
+
+# 重排站点: 日级顺序(无东六索) → 从小时级10站中取对应索引
+basin_idx_map = []
+for bname in daily_basin_order:
+    if bname in name_list:
+        basin_idx_map.append(name_list.index(bname))
+    else:
+        raise ValueError(f"站点 {bname} 在小时级CLDAS中未找到")
+hourly_data = hourly_data[:, basin_idx_map, :]  # (T_total, 9, 8)
+
+name_list_final = np.array(daily_basin_order)
+
+print(hourly_data.shape, hourly_time.shape, name_list_final, variables_final)
+np.savez(save_path, data=hourly_data, time=hourly_time, name_list=name_list_final, variables=variables_final)
+
