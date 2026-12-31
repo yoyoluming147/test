@@ -1,0 +1,157 @@
+import os
+import numpy as np
+import torch
+
+
+# # 制作CLDAS产流数据路径npy文件
+# folder = '/home/maoganquan/leixifan/wujiang_project/data/wujiang_CLDAS_daily/流域平均_split'
+# station_order =  ['东索','乌格构', '大格', '大花水上游', '思沙', '构思', '洪家渡上游', '洪引东', '索乌']
+# save_path = os.path.join(folder, 'CLDAS_grid_total.npy')
+
+# path_list = []
+# for name in station_order:
+#     path_feature = os.path.join(folder, f'{name}_features.npz')
+#     path_tp = os.path.join(folder, f'{name}_tp.npz')
+#     path_list.extend([path_feature, path_tp])
+
+# path_arr = np.array(path_list)
+# print(path_arr)
+# np.save(save_path, path_arr)
+
+
+# # 制作EC产流数据路径npy文件
+# folder = '/home/maoganquan/wujiang_data/hourly_data/EC_网格_08_2016-2025'
+# station_order =  ['东索','乌格构', '大格', '大花水上游', '思沙', '构思', '洪家渡上游', '洪引东', '索乌']
+# save_path = os.path.join(folder, 'EC_0.1_网格.npy')
+
+# path_list = []
+# for name in station_order:
+#     path_feature = os.path.join(folder, f'{name}_features.npz')
+#     path_tp = os.path.join(folder, f'{name}_tp.npz')
+#     path_list.extend([path_feature, path_tp])
+
+# path_arr = np.array(path_list)
+# print(path_arr)
+# np.save(save_path, path_arr)
+
+
+
+# target_var = ['NRT_sm100', 'NRT_sm040', 'NRT_sm200', 'NRT_st040', 'NRT_rsm50', 'NRT_st010', 'NRT_st005', 'NRT_tg']
+# path = '/home/maoganquan/leixifan/wujiang_project/data/wujiang_CLDAS_daily/网格_split/东索_features.npz'
+# data = np.load(path, allow_pickle=True)
+# variables = data['variables'].tolist()
+# idx_list = [variables.index(var) for var in target_var]
+# print(variables)
+
+
+# # 统计旧小时区间流量中负值数量
+# path = '/home/maoganquan/leixifan/processed_data_hourly_new/data_2016-2024/corrected_flow_data/客户处理后的区间流量数据_无东六索_修正.npz'
+# data = np.load(path, allow_pickle=True)
+# arr = data['data']
+# print((arr < 0).sum())
+
+
+# # 旧流量数据：'2016-01-01 00:00:00'~'2024-12-31 23:00:00'
+# path = '/home/maoganquan/leixifan/wujiang_project/data/最新_流量-小时级.npz'
+# data = np.load(path, allow_pickle=True)
+# arr = data['data'][31*24-1:-(365*24+1)]
+# time = data['times'][31*24-1:-(365*24+1)]
+# flow_name = data['flow_name']
+# print(arr.shape)
+# print(time[:24], time[-24:])
+# save_path = '/home/maoganquan/leixifan/wujiang_project/data/processed_最新_流量-小时级.npz'
+# np.savez(save_path, data=arr, times=time, flow_name=flow_name)
+
+
+# # path = '/home/maoganquan/leixifan/wujiang_project/data/2016-2026_data/CLDAS_流域平均_split/东索_tp.npz'
+# path = '/home/maoganquan/leixifan/wujiang_project/data/2016-2025_data/pangu_网格_split_tp/东索_tp.npz'
+# data = np.load(path, allow_pickle=True)
+# time = data['time']
+# all_len = time.shape[0]
+# train_len = int(all_len * 0.8862)  # 0.832  0.8862
+# val_len = int(all_len * 0.02)
+
+# train_range = [0, train_len]
+# val_range = [train_len, train_len+val_len]
+# test_range = [train_len+val_len, all_len]
+# print(time[test_range[0]:test_range[1]][0], time[test_range[0]:test_range[1]][-1])
+
+path = '/home/maoganquan/zhaoshilong/wujiang_project/20261029/Qianyaun_data_23train/EC/善泥坡_tp.npz'
+data = np.load(path, allow_pickle=True)
+arr = data['data']
+times = data['time']
+# flow_name = data['flow_name']
+# print(data.files)
+print(times, arr.shape)
+
+# path = '/home/maoganquan/leixifan/wujiang_project/data/2016-2026_data/CLDAS_流域平均_split/东索_features.npz'
+# data = np.load(path, allow_pickle=True)
+# s_idx = -115  # -246-30
+# e_idx = -115+30  # -246
+# arr = data['data'][s_idx:e_idx]
+# time = data['time'][s_idx:e_idx]
+# # print(time, arr.shape, data['flow_name'])
+# print(time, arr.shape)
+# print(arr)
+# # print(data['time'][-1])
+
+# def _read_hourly_cldas(path, common_time):
+#     """
+#     加载小时级CLDAS数据(预测当天0-7点实时气象)。
+#     返回: per_basin_features (list of 9 tensors, each (T_hours, n_features))
+#     以及 hourly_time (T_hours,) 日期时间字符串数组
+#     """
+#     ERA5_index = [1,2,3,9,12,13,14]
+#     hourly_cldas_start = 0
+#     hourly_cldas_end = 8
+
+#     # 变量索引: 7个特征 + 1降水 = 8个
+#     cldas_feat_indices = list(ERA5_index)  # [1,2,3,9,12,13,14]
+#     cldas_tp_idx = -1  # NRT_precip1h
+#     all_indices = cldas_feat_indices + [cldas_tp_idx]  # 8个变量
+#     n_features = len(all_indices)
+
+#     # 拼接(已选好变量, 维度一致)
+#     data = np.load(path, allow_pickle=True)
+#     hourly_data = data['data'][:, :, all_indices]  # (T_total, 9, 8)
+#     hourly_time = data['time']   # (T_total,)
+#     n_station = hourly_data.shape[1]
+
+#     # 按common_time过滤
+#     start_date = common_time[0]
+#     end_date = common_time[1]
+#     mask = (hourly_time >= start_date) & (hourly_time < end_date)
+#     # 找到第一个满足条件的索引, 向前保留一些余量(用于窗口提取)
+#     first_valid = np.where(mask)[0][0] if mask.any() else 0
+#     last_valid = np.where(mask)[0][-1] if mask.any() else len(hourly_time)-1
+#     # 扩展范围以确保能提取预测当天的CLDAS窗口
+#     margin = abs(min(0, hourly_cldas_start)) + abs(max(0, hourly_cldas_end)) + 24
+#     extract_start = max(0, first_valid - margin)
+#     extract_end = min(len(hourly_time), last_valid + margin + 1)
+#     hourly_data = hourly_data[extract_start:extract_end]
+#     hourly_time = hourly_time[extract_start:extract_end]
+
+#     print(f"[HourlyCLDAS] 过滤后: data={hourly_data.shape}, time={hourly_time[0]}~{hourly_time[-1]}")
+
+#     # 构建日期→小时索引映射(每天0:00的索引)
+#     date_to_hour0 = {}
+#     for h_idx, h_time in enumerate(hourly_time):
+#         date_str = str(h_time)[:10]
+#         if date_str not in date_to_hour0:
+#             date_to_hour0[date_str] = h_idx
+
+#     # 按站点拆分
+#     per_basin_data = []
+#     for b_idx in range(n_station):
+#         per_basin_data.append(torch.from_numpy(hourly_data[:, b_idx, :].astype(np.float32)))
+
+#     return per_basin_data, hourly_time, date_to_hour0, n_features
+
+
+# if __name__ == "__main__":
+#     path = '/home/maoganquan/wujiang_data/hourly_data/2016-2026_CLDAS_total_area_weighted.npz'
+#     common_time = ('2016-01-01', '2025-12-31')
+#     hourly_cldas_per_basin, \
+#     hourly_cldas_time, \
+#     hourly_cldas_date_map, \
+#     hourly_cldas_n_features  = _read_hourly_cldas(path, common_time)
