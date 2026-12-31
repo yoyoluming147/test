@@ -1,0 +1,19 @@
+import argparse
+import json
+
+def save_args(args, filename):
+    with open(filename, 'w') as f:
+        json.dump(vars(args), f, indent=4)
+
+# 从JSON文件加载参数
+def load_args(filename):
+    with open(filename, 'r') as f:
+        args_dict = json.load(f)
+    
+    # 重新创建参数对象
+    args = argparse.Namespace(**args_dict)
+    return args
+
+# 使用示例
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description='示例程序')
