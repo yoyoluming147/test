@@ -1,0 +1,11 @@
+matplotlib==3.9.4
+modelscope==1.27.0
+networkx==3.2.1
+numpy==1.26.4
+pandas==2.3.0
+swift==2.35.0
+ms_swift ==3.5.0
+torch==2.5.1
+torch-npu==2.5.1
+torchcde==0.2.5
+transformers==4.53.2
