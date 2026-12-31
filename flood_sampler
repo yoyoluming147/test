@@ -1,0 +1,105 @@
+import numpy as np
+import torch
+from torch.utils.data import WeightedRandomSampler
+from datetime import datetime, timedelta
+
+
+def parse_flood_dates(flood_file):
+    """
+    解析洪水日期文件，返回所有洪水期 (start_date, end_date) 列表。
+    文件格式: 站点名  YYYY-MM-DD HH   YYYY-MM-DD HH
+    """
+    flood_periods = []
+    with open(flood_file, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            # 格式: 站点名  起始日期 起始小时  结束日期 结束小时
+            # parts[0] = 站点名, parts[1] = 起始日期, parts[2] = 起始小时, parts[3] = 结束日期, parts[4] = 结束小时
+            try:
+                start_str = parts[1]
+                end_str = parts[3]
+                start_date = datetime.strptime(start_str, '%Y-%m-%d')
+                end_date = datetime.strptime(end_str, '%Y-%m-%d')
+                flood_periods.append((start_date, end_date))
+            except (ValueError, IndexError):
+                continue
+    return flood_periods
+
+
+def build_flood_date_set(flood_periods, expand_days=2):
+    """
+    将洪水期展开为日期集合。
+    expand_days: 向前后各扩展的天数，用于捕获洪水的涨落过程。
+    """
+    flood_dates = set()
+    for start_date, end_date in flood_periods:
+        current = start_date - timedelta(days=expand_days)
+        end = end_date + timedelta(days=expand_days)
+        while current <= end:
+            flood_dates.add(current.strftime('%Y-%m-%d'))
+            current += timedelta(days=1)
+    return flood_dates
+
+
+def compute_flood_weights(time_data, train_start_idx, train_end_idx,
+                          sample_len, window_size, flood_date_set,
+                          flood_weight=5.0):
+    """
+    为每个训练样本计算洪水权重。
+
+    Args:
+        time_data: 完整的时间数组 (T,), 元素为日期字符串 'YYYY-MM-DD'
+        train_start_idx: 训练集在时间数组中的起始索引
+        train_end_idx: 训练集在时间数组中的结束索引
+        sample_len: 输入序列长度 (e.g. 7)
+        window_size: 滑动窗口大小 = sample_len + predict_len (e.g. 8)
+        flood_date_set: 洪水日期集合
+        flood_weight: 洪水样本的权重倍数
+
+    Returns:
+        weights: (num_samples,) 每个样本的采样权重
+        flood_mask: (num_samples,) bool, 标记哪些样本是洪水样本
+    """
+    num_samples = train_end_idx - train_start_idx - window_size + 1
+    if num_samples <= 0:
+        return None, None
+
+    weights = np.ones(num_samples, dtype=np.float32)
+    flood_mask = np.zeros(num_samples, dtype=bool)
+
+    for i in range(num_samples):
+        # 样本 i 的目标时间步在原始数据中的索引
+        target_idx = train_start_idx + i + sample_len
+        if target_idx < len(time_data):
+            target_date = str(time_data[target_idx])[:10]
+            if target_date in flood_date_set:
+                weights[i] = flood_weight
+                flood_mask[i] = True
+
+    flood_count = flood_mask.sum()
+    total_count = len(flood_mask)
+    print(f"[FloodSampler] 训练样本总数: {total_count}, 洪水样本数: {flood_count} "
+          f"({100*flood_count/total_count:.1f}%), 权重倍数: {flood_weight}")
+
+    return weights, flood_mask
+
+
+def create_flood_sampler(weights, num_samples=None):
+    """
+    创建 WeightedRandomSampler。
+    """
+    if weights is None:
+        return None
+    if num_samples is None:
+        num_samples = len(weights)
+    sampler = WeightedRandomSampler(
+        weights=torch.DoubleTensor(weights),
+        num_samples=num_samples,
+        replacement=True
+    )
+    return sampler
