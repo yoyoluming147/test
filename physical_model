@@ -1,0 +1,148 @@
+import torch
+from torch import nn
+from .hydrolayer import DayPRNNLayer, HourPRNNLayer, ConvLayer, ScaleLayer
+
+
+class HydroModel(nn.Module):
+    """PyTorch model for hydrology modeling"""
+    def __init__(self, input_shape, data_type, seed, num_filters, model_type='hybrid'):
+        super(HydroModel, self).__init__()
+        self.model_type = model_type
+        self.input_shape = input_shape
+        
+        if model_type == 'hybrid':
+            if data_type == 'daily':
+                self.hydro = DayPRNNLayer(mode='normal')
+            elif data_type == 'hourly':
+                self.hydro = HourPRNNLayer(mode='normal')
+            self.scale = ScaleLayer()
+            self.conv1 = ConvLayer(filters=num_filters, kernel_size=10, padding='causal', seed=seed)
+            self.conv2 = ConvLayer(filters=1, kernel_size=1, padding='causal', seed=seed)
+            
+            # Initialize conv layers
+            with torch.no_grad():
+                dummy_input = torch.zeros((1, input_shape[0], input_shape[1]))
+                hydro_output = self.hydro(dummy_input)
+                x_hydro = torch.cat([dummy_input, hydro_output], dim=-1)
+                x_scale = self.scale(x_hydro)
+                self.conv1(x_scale)  # Initialize conv1
+                self.conv2(torch.zeros((1, input_shape[0], num_filters)))  # Initialize conv2
+                
+        elif model_type == 'physical':
+            if data_type == 'daily':
+                self.hydro = DayPRNNLayer(mode='normal')
+            elif data_type == 'hourly':
+                self.hydro = HourPRNNLayer(mode='normal')
+            else:
+                raise Exception('data_type error!')
+        elif model_type == 'common':
+            # Initialize with dummy input to create parameters
+            self.conv1 = ConvLayer(filters=num_filters, kernel_size=10, padding='causal', seed=seed)
+            self.conv2 = ConvLayer(filters=1, kernel_size=1, padding='causal', seed=seed)
+            
+            # Force parameter initialization by doing a forward pass with dummy data
+            with torch.no_grad():
+                dummy_input = torch.zeros((1, input_shape[0], input_shape[1]))
+                x = self.conv1(dummy_input)
+                self.conv2(x)
+    
+    def forward(self, x, y):
+        if self.model_type == 'hybrid':
+            hydro_output = self.hydro(x)
+            x_hydro = torch.cat([x, hydro_output], dim=-1)
+            x_scale = self.scale(x_hydro)
+            cnn_output = self.conv1(x_scale)
+            output = self.conv2(cnn_output)
+            return output
+        elif self.model_type == 'physical':
+            output = self.hydro(x, y)
+            return output
+        elif self.model_type == 'common':
+            x = self.conv1(x)
+            output = self.conv2(x)
+            return output
+        else:
+            raise ValueError("model_type异常") 
+
+    def grad_state_dict(self):
+        params_to_save = filter(lambda p: p[1].requires_grad, self.named_parameters())
+        save_list = [p[0] for p in params_to_save]
+        return  {name: param.detach() for name, param in self.state_dict().items() if name in save_list}
+
+def create_model(input_shape, data_type, seed, num_filters, model_type='hybrid'):
+    """Create a PyTorch model.
+    -- input_shape: the shape of input, controlling the time sequence length of the P-RNN
+    -- seed: the random seed for the weights initialization of the 1D-CNN layers
+    -- num_filters: the number of filters for the 1D-CNN layer
+    -- model_type: can be 'hybrid', 'physical', or 'common'
+    """
+    torch.manual_seed(seed)
+    model = HydroModel(input_shape, data_type, seed, num_filters, model_type)
+    return model
+
+class EarlyStopping:
+    """Early stopping to prevent overfitting"""
+    def __init__(self, patience=20, min_delta=0.005, restore_best_weights=True):
+        self.patience = patience
+        self.min_delta = min_delta
+        self.restore_best_weights = restore_best_weights
+        self.best_score = None
+        self.best_weights = None
+        self.counter = 0
+        self.early_stop = False
+        
+    def __call__(self, model, score):
+        if self.best_score is None:
+            self.best_score = score
+            self.best_weights = {k: v.clone().detach() for k, v in model.state_dict().items()}
+        elif score < self.best_score + self.min_delta:
+            self.counter += 1
+            if self.counter >= self.patience:
+                self.early_stop = True
+        else:
+            self.best_score = score
+            self.best_weights = {k: v.clone().detach() for k, v in model.state_dict().items()}
+            self.counter = 0
+            
+        return self.early_stop
+    
+    def restore_weights(self, model):
+        if self.restore_best_weights and self.best_weights is not None:
+            model.load_state_dict(self.best_weights)
+
+class ReduceLROnPlateau:
+    """Reduce learning rate when a metric has stopped improving"""
+    def __init__(self, optimizer, mode='max', factor=0.8, patience=5, min_delta=0.005, min_lr=1e-6, cooldown=0):
+        self.optimizer = optimizer
+        self.mode = mode
+        self.factor = factor
+        self.patience = patience
+        self.min_delta = min_delta
+        self.min_lr = min_lr
+        self.cooldown = cooldown
+        self.cooldown_counter = 0
+        self.best = None
+        self.counter = 0
+        
+    def step(self, metrics):
+        current = metrics
+        
+        if self.best is None:
+            self.best = current
+        elif (self.mode == 'max' and current < self.best + self.min_delta) or \
+             (self.mode == 'min' and current > self.best - self.min_delta):
+            if self.cooldown_counter > 0:
+                self.cooldown_counter -= 1
+            else:
+                self.counter += 1
+                if self.counter >= self.patience:
+                    for param_group in self.optimizer.param_groups:
+                        old_lr = param_group['lr']
+                        new_lr = max(old_lr * self.factor, self.min_lr)
+                        param_group['lr'] = new_lr
+                        print(f'Reducing learning rate from {old_lr} to {new_lr}')
+                    self.counter = 0
+                    self.cooldown_counter = self.cooldown
+        else:
+            self.best = current
+            self.counter = 0
