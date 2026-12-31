@@ -1,0 +1,547 @@
+from typing import Optional, List
+import torch
+import torch.nn as nn
+from model.layers import DecodingLayer, TypeEmbedding, TimeEmbedding, NodeEmbedding, Node2Token, TimeEmbeddingRainy
+from model.layers import Time2Token, RainfallGroupAttn, GridAttentionModule, GridAttentionModule_ec, FusionMLPHourly, FusionMLPDaily
+from model.sandglassAttn import SAG
+from utils.utils import topological_sort
+
+
+class STALLM(nn.Module):
+    def __init__(self, args, data_provider, basemodel, adj_mx=None, dis_mx=None):
+        super().__init__()
+
+        self.args = args
+        sample_len= args.sample_len
+        ec_sample_len = args.ec_sample_len
+        output_len = args.predict_len
+        input_dim = args.input_dim
+        output_dim = args.output_dim
+        node_emb_dim=args.node_emb_dim
+        sag_dim = args.sag_dim
+        sag_tokens = args.sag_tokens
+        grid_feature_dim_q = args.grid_feature_dim_q
+        grid_feature_dim_kv = args.grid_feature_dim_kv
+        grid_feature_dim_intervalflow = args.grid_feature_dim_intervalflow
+        grid_feature_dim_kv_ec = args.grid_feature_dim_kv_ec
+        grid_model_dim = args.grid_model_dim
+        grid_mlp_hidden = args.grid_mlp_hidden
+        use_node_embedding = args.node_embedding
+        use_timetoken= args.time_token
+        use_sandglassAttn = args.sandglassAttn
+        dropout = args.dropout
+        trunc_k = args.trunc_k
+        t_dim = args.t_dim
+        wo_conloss=args.wo_conloss
+
+        self.topological_sort_node = True
+        
+        self.hydropower_hydropower_mapping = data_provider.hydropower_hydropower_mapping
+        self.hydroplogy_hydropower_mapping = data_provider.hydroplogy_hydropower_mapping
+        self.level_hydropower_mapping = data_provider.level_hydropower_mapping
+
+        num_nodes_list = data_provider.grid_node_list
+        num_nodes = []
+        for i, item in enumerate(num_nodes_list):
+            if i % 2 == 0:
+                num_nodes.append(item)
+
+        num_nodes_list_ec = data_provider.grid_node_list_ec
+        num_nodes_ec = []
+        for i, item in enumerate(num_nodes_list_ec):
+            if i % 2 == 0:
+                num_nodes_ec.append(item)
+        
+        self.att_modules = nn.ModuleList([
+            GridAttentionModule(
+                feature_dim_q = grid_feature_dim_q,
+                feature_dim_kv = grid_feature_dim_kv,
+                feature_dim_intervalflow = grid_feature_dim_intervalflow,
+                model_dim = grid_model_dim,
+                num_nodes = num_nodes[i],
+                mlp_hidden = grid_mlp_hidden
+                )
+        for i in range(len(num_nodes))
+        ])
+        
+        self.att_modules_ec = nn.ModuleList([
+            GridAttentionModule_ec(
+                feature_dim_q = grid_feature_dim_q,
+                feature_dim_kv = grid_feature_dim_kv_ec,
+                feature_dim_intervalflow = grid_feature_dim_intervalflow,
+                model_dim = grid_model_dim,
+                num_nodes = num_nodes_ec[i],
+                mlp_hidden = grid_mlp_hidden
+            )
+            for i in range(len(num_nodes_ec))
+        ])
+
+        tim_dim = t_dim * 2  # month, hour    
+        type_dim = t_dim
+        self.setadj(adj_mx,dis_mx)
+
+        self.output_dim = output_dim
+        self.input_dim = input_dim
+
+        self.emb_dim = basemodel.emb_dim
+        self.basemodel = basemodel
+
+        self.sample_len = sample_len
+        self.ec_sample_len = ec_sample_len
+        self.output_len = output_len
+        self.sag_tokens = sag_tokens
+
+        self.type_embedding = TypeEmbedding(type_dim=t_dim)
+        
+        self.use_sandglassAttn = use_sandglassAttn
+        if use_sandglassAttn:
+            self.wo_conloss = wo_conloss
+            self.sandglassAttn = SAG(sag_dim=sag_dim, sag_tokens=sag_tokens, emb_dim=self.emb_dim, sample_len=sample_len, features=input_dim ,dropout=dropout)
+
+        self.spatialTokenizer_interval_flow = Node2Token(sample_len=sample_len,features=input_dim,node_emb_dim=node_emb_dim,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,type_dim=type_dim,dropout=dropout,use_node_embedding=False)
+        self.spatialTokenizer_hydropower =  Node2Token(sample_len=sample_len,features=4,node_emb_dim=node_emb_dim,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,type_dim=type_dim,dropout=dropout,use_node_embedding=False)
+        self.spatialTokenizer_hydropology =  Node2Token(sample_len=sample_len,features=2,node_emb_dim=node_emb_dim,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,type_dim=type_dim,dropout=dropout,use_node_embedding=False)
+        self.spatialTokenizer_level =  Node2Token(sample_len=sample_len,features=1,node_emb_dim=node_emb_dim,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,type_dim=type_dim,dropout=dropout,use_node_embedding=False)
+        self.spatialTokenizer_grid =  Node2Token(sample_len=sample_len,features=grid_model_dim,node_emb_dim=node_emb_dim,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,type_dim=type_dim,dropout=dropout,use_node_embedding=False)
+        
+        self.spatialTokenizer_grid_ec =  Node2Token(sample_len=ec_sample_len,features=grid_model_dim,node_emb_dim=node_emb_dim,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,type_dim=type_dim,dropout=dropout,use_node_embedding=False)
+        
+        self.rainfall_group_attn = RainfallGroupAttn(emb_dim=self.emb_dim, num_hydropower=data_provider.N_hydropower)
+        
+        self.out_mlp = DecodingLayer(input_dim=output_dim*sample_len, \
+                                     emb_dim=self.emb_dim, \
+                                     output_dim=output_dim*output_len)
+
+        if args.rainfall:
+            self.spatialTokenizer_rainfall =  Node2Token(sample_len=sample_len,features=1,node_emb_dim=node_emb_dim,\
+                                                    emb_dim=self.emb_dim, \
+                                                    tim_dim=tim_dim,type_dim=type_dim,dropout=dropout,use_node_embedding=False)
+            self.spatialTokenizer_rainfall_y =  Node2Token(sample_len=sample_len // 2,features=1,node_emb_dim=node_emb_dim,\
+                                                    emb_dim=self.emb_dim, \
+                                                    tim_dim=tim_dim,type_dim=type_dim,dropout=dropout,use_node_embedding=False)
+            self.timeembedding = TimeEmbeddingRainy(t_dim=t_dim)
+        else:
+            self.timeembedding = TimeEmbedding(t_dim=t_dim)
+
+        self.use_node_embedding = use_node_embedding
+        if use_node_embedding:
+            self.node_embd_layer = NodeEmbedding(adj_mx=adj_mx,node_emb_dim=node_emb_dim, k=trunc_k, dropout=dropout)
+
+        self.use_timetoken = use_timetoken
+        if use_timetoken:
+            self.timeTokenizer_interval_flow = Time2Token(sample_len=sample_len,features=input_dim,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,dropout=dropout) # 区间流量1特征
+            self.timeTokenizer_hydropower = Time2Token(sample_len=sample_len,features=4,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,dropout=dropout) # 水电站4特征
+            self.timeTokenizer_hydrology = Time2Token(sample_len=sample_len,features=2,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,dropout=dropout) # 水文站2特征
+            self.timeTokenizer_level = Time2Token(sample_len=sample_len,features=1,\
+                                            emb_dim=self.emb_dim, \
+                                            tim_dim=tim_dim,dropout=dropout) # 水位站1特征
+
+            if args.rainfall:
+                self.timeTokenizer_rainfall = Time2Token(sample_len=sample_len,features=1,\
+                                                    emb_dim=self.emb_dim, \
+                                                    tim_dim=tim_dim,dropout=dropout) # 雨量站1特征
+        
+        self.layer_norm = nn.LayerNorm(self.emb_dim)
+
+        # ---- 小时级CLDAS tokenizer ----
+        self.use_hourly_cldas = getattr(args, 'use_hourly_cldas', False)
+        if self.use_hourly_cldas:
+            n_hours = args.hourly_cldas_end - args.hourly_cldas_start
+            n_cldas_features = len(args.ERA5_index) + 1  # 7 features + 1 precip
+            self.spatialTokenizer_hourly_cldas = Node2Token(
+                sample_len=n_hours,
+                features=n_cldas_features,
+                node_emb_dim=node_emb_dim,
+                emb_dim=self.emb_dim,
+                tim_dim=tim_dim,
+                type_dim=type_dim,
+                dropout=dropout,
+                use_node_embedding=False
+            )
+            print(f"[HourlyCLDAS] Node2Token: sample_len={n_hours}, features={n_cldas_features}")
+
+        # ---- 小时级流量 tokenizer (昨日最后N小时区间流量, 进入交错组末尾) ----
+        self.use_hourly_flow = getattr(args, 'hourly_flow', 0)
+        if self.use_hourly_flow:
+            self.spatialTokenizer_hourly_flow = Node2Token(
+                sample_len=args.hourly_sample_len,
+                features=input_dim,
+                node_emb_dim=node_emb_dim,
+                emb_dim=self.emb_dim,
+                tim_dim=tim_dim,
+                type_dim=type_dim,
+                dropout=dropout,
+                use_node_embedding=False
+            )
+            print(f"[HourlyFlow] Node2Token: sample_len={args.hourly_sample_len}, features={input_dim}")
+
+        # self.interval_flow_patch_tokenizer = TimeSeriesPatchEncoder(patch_len=3)
+
+
+    def forward(self,
+                x: torch.FloatTensor,
+                hydropower_x: torch.FloatTensor,
+                hydrology_x: torch.FloatTensor,
+                level_x: torch.FloatTensor,
+                rainfall_x: torch.FloatTensor,
+                rainfall_y: torch.FloatTensor,
+                grid_feature_x: List[torch.Tensor],
+                grid_tp_x: List[torch.Tensor],
+                intervalflow: List[torch.Tensor],
+                grid_feature_x_ec: List[torch.Tensor],
+                grid_tp_x_ec: List[torch.Tensor],
+                timestamp: torch.Tensor,
+                prompt_prefix: Optional[torch.LongTensor],
+                mask: torch.LongTensor,
+                hourly_cldas_x: Optional[torch.Tensor] = None,
+                hourly_x: Optional[torch.FloatTensor] = None,
+                hourly_te: Optional[torch.Tensor] = None):
+        other_loss = []
+        timestamp = timestamp[:,:self.sample_len,:]
+
+        B,N,TF = x.shape #(Batch,N,T*features)
+        N_hypdropower = hydropower_x.shape[1]
+        N_hypdropology = hydrology_x.shape[1]
+        N_level = level_x.shape[1]
+        N_rainfall = rainfall_x.shape[1]
+
+        # # patch 操作
+        # interval_flow_patch_token = self.interval_flow_patch_tokenizer(x)
+        # spatial_token_interval_flow = interval_flow_patch_token
+        
+        
+        
+        type_embedding_interval_flow = self.type_embedding(torch.ones((B, N), dtype=torch.long).cuda()*0)
+        type_embedding_hydropower = self.type_embedding(torch.ones((B, N_hypdropower), dtype=torch.long).cuda()*1)
+        type_embedding_hydropology = self.type_embedding(torch.ones((B, N_hypdropology), dtype=torch.long).cuda()*2)
+        type_embedding_level = self.type_embedding(torch.ones((B, N_level), dtype=torch.long).cuda()*3)
+        
+       
+        # emb of time
+        if self.args.rainfall:
+            te, te_y = self.timeembedding(timestamp)
+        else:
+            te = self.timeembedding(timestamp) #(B,T,tim_dim)
+        # emb of nodes
+        if self.use_node_embedding:
+            ne = self.node_embd_layer()
+        else:
+            ne = None
+
+        # spatial token
+        spatial_token_interval_flow = self.spatialTokenizer_interval_flow(x,te,ne,type_embedding_interval_flow,mask)  # torch.Size([64, 9, 768])
+        
+        spatial_token_hydropower = []
+        if self.args.hydropower:
+            spatial_token_hydropower = self.spatialTokenizer_hydropower(hydropower_x,te,None,type_embedding_hydropower,mask)  # torch.Size([64, 12, 768])
+
+        spatial_token_hydropology = []
+        if self.args.hydropology:
+            spatial_token_hydropology = self.spatialTokenizer_hydropology(hydrology_x,te,None,type_embedding_hydropology,mask)  # torch.Size([64, 6, 768])
+
+        spatial_token_level = [] 
+        if self.args.level:
+            spatial_token_level = self.spatialTokenizer_level(level_x,te,None,type_embedding_level,mask)  # torch.Size([64, 11, 768])
+
+        spatial_token_rainfall = [] 
+        if self.args.rainfall:
+            type_embedding_rainfall = self.type_embedding(torch.ones((B, N_rainfall), dtype=torch.long).cuda()*4)
+            # type_embedding_rainfall_y = self.type_embedding(torch.ones((B, N_rainfall), dtype=torch.long).cuda()*4)
+            spatial_token_rainfall = self.spatialTokenizer_rainfall(rainfall_x,te_y,None,type_embedding_rainfall,mask)  # torch.Size([64, 250, 768])
+            # spatial_token_rainfall = self.spatialTokenizer_rainfall_y(rainfall_y,te_y,None,type_embedding_rainfall_y,mask)  # torch.Size([64, 250, 768])
+
+
+        if self.args.ERA5_runoff:
+            attn_outputs = []
+            for i in range(len(grid_tp_x)):
+                attn_output_i = self.att_modules[i](grid_tp_x[i], grid_feature_x[i], intervalflow[i])
+                attn_output_i = attn_output_i.view(-1, attn_output_i.shape[1]*attn_output_i.shape[2]).unsqueeze(1)
+                attn_outputs.append(attn_output_i)
+            attn_outputs = torch.cat(attn_outputs, dim = 1)
+            N_attn_output = attn_outputs.shape[1]
+            type_embedding_attn_output = self.type_embedding(torch.ones((B, N_attn_output), dtype=torch.long).cuda()*4)
+            spatial_token_attn_output = self.spatialTokenizer_grid(attn_outputs,te,None,type_embedding_attn_output,mask)
+        else:
+            spatial_token_attn_output = []
+
+
+        if self.args.EC_runoff:
+            attn_outputs_ec = []
+            for i in range(len(grid_tp_x_ec)):
+                attn_output_i = self.att_modules_ec[i](grid_tp_x_ec[i], grid_feature_x_ec[i], intervalflow[i])
+                attn_output_i = attn_output_i.view(-1, attn_output_i.shape[1]*attn_output_i.shape[2]).unsqueeze(1)
+                attn_outputs_ec.append(attn_output_i)
+            attn_outputs_ec = torch.cat(attn_outputs_ec, dim = 1)
+            N_attn_output_ec = attn_outputs_ec.shape[1]
+            type_embedding_attn_output_ec = self.type_embedding(torch.ones((B, N_attn_output_ec), dtype=torch.long).cuda()*5)
+            spatial_token_attn_output_ec = self.spatialTokenizer_grid_ec(attn_outputs_ec,te,None,type_embedding_attn_output_ec,mask)
+        else:
+            spatial_token_attn_output_ec = []
+
+        # ---- 小时级CLDAS token (预测当天0-7点实时气象) ----
+        if self.use_hourly_cldas and hourly_cldas_x is not None and hourly_cldas_x.numel() > 0:
+            hourly_cldas_x = hourly_cldas_x.cuda()
+            N_cldas = hourly_cldas_x.shape[1]
+            type_embedding_hourly_cldas = self.type_embedding(torch.ones((B, N_cldas), dtype=torch.long).cuda()*6)
+            spatial_token_hourly_cldas = self.spatialTokenizer_hourly_cldas(
+                hourly_cldas_x, te, None, type_embedding_hourly_cldas, mask)
+        else:
+            spatial_token_hourly_cldas = []
+
+
+        # ---- 小时级流量 token (昨日最后8h区间流量, 进入交错组末尾) ----
+        # type index 7 (hourly_cldas=6, hourly_flow=7), 与 TypeEmbedding num_embeddings=8 对应
+        if self.use_hourly_flow and hourly_x is not None and hourly_x.numel() > 0:
+            hourly_x = hourly_x.cuda()
+            N_hourly = hourly_x.shape[1]
+            type_embedding_hourly = self.type_embedding(torch.ones((B, N_hourly), dtype=torch.long).cuda()*7)
+            te_hourly = self.timeembedding(hourly_te)
+            spatial_token_hourly_flow = self.spatialTokenizer_hourly_flow(
+                hourly_x, te_hourly, None, type_embedding_hourly, mask)
+        else:
+            spatial_token_hourly_flow = []
+
+
+        token_interval_flow_idx = spatial_token_interval_flow.shape[1]
+        
+        if self.topological_sort_node:
+            spatial_token_interval_flow = spatial_token_interval_flow[:,self.node_order,:]
+            
+        # ----------------------------------------------------------
+        # hourly_cldas 放入交错组(ERA5 之后, flow 之前); hourly_flow 放交错组末尾(EC 之后)
+        # 交错顺序: [ERA5, hourly_cldas, flow, EC, hourly_flow] -> flow 索引 = use_grid_data_num - EC_runoff (hourly_flow 在 EC 之后, 不影响 flow 索引)
+        spatial_token_total = [spatial_token_hydropower, spatial_token_hydropology, spatial_token_level,
+                               spatial_token_attn_output, spatial_token_hourly_cldas, spatial_token_rainfall,
+                               spatial_token_interval_flow, spatial_token_attn_output_ec, spatial_token_hourly_flow]
+        hourly_cldas_active = self.use_hourly_cldas and hourly_cldas_x is not None and hourly_cldas_x.numel() > 0
+        hourly_flow_active = self.use_hourly_flow and hourly_x is not None and hourly_x.numel() > 0
+        select_mask = [self.args.hydropower, self.args.hydropology, self.args.level,
+                       self.args.ERA5_runoff, hourly_cldas_active, self.args.rainfall,
+                       1, self.args.EC_runoff, hourly_flow_active]
+        use_spatial_token = [spatial_token_single for spatial_token_single, mask in zip(spatial_token_total, select_mask) if mask]
+        
+        use_grid_data_num = self.args.EC_runoff + self.args.ERA5_runoff + (1 if hourly_cldas_active else 0)
+        # hourly_flow 进入交错组末尾: 交错步长 = use_grid_data_num + 1(flow) + hourly_offset(hourly_flow)
+        hourly_offset = 1 if hourly_flow_active else 0
+        interleaved_count = use_grid_data_num + 1 + hourly_offset
+        if self.args.token_rearrange and use_grid_data_num != 0:
+            fixed_use_spatial_token = use_spatial_token[:-interleaved_count]  # 对水电、水文、水位站不进行重排，因为站点数不一致
+            fixed_node_num = sum([spatial_token_single.shape[1] for spatial_token_single in fixed_use_spatial_token])
+            spatial_token_list = fixed_use_spatial_token
+            # 在站点维度(10)上循环，按位置交替拼接
+            for i in range(spatial_token_interval_flow.shape[1]):
+                # 对使用的EC或ERA5以及区间流量遍历
+                for spatial_token_single in use_spatial_token[-interleaved_count:]:
+                    spatial_token_list.append(spatial_token_single[:, i:i + 1, :])
+            spatial_token = torch.concat(spatial_token_list, dim=1)
+        else:
+            spatial_token = torch.concat(use_spatial_token, dim=1)
+        # ----------------------------------------------------------
+
+      # spatial -> sandglassAttn
+        st_embedding = spatial_token  # (64,11+6+12,768)
+        s_num = N
+        if self.use_sandglassAttn:
+            s_num = self.sag_tokens
+            st_embedding,attn_weights = self.sandglassAttn.encode(st_embedding) #(B,N',D) #attn_weights(B,N',N)
+            if not self.wo_conloss:
+                scale = attn_weights.sum(dim=1)#(B,N)
+
+                sag_score = torch.einsum('bmn,bhn->bhm',self.adj_mx[None,:,:],attn_weights)
+                other_loss.append(-((sag_score*attn_weights-attn_weights*attn_weights)).sum(dim=2).mean()*10)
+
+                Dirichlet = torch.distributions.dirichlet.Dirichlet(self.alpha)
+                other_loss.append(-Dirichlet.log_prob(torch.softmax(scale,dim=-1)).sum())
+        
+        if self.use_timetoken:
+            time_tokens_interval_flow = self.timeTokenizer_interval_flow(x,te,mask)
+            # time_tokens_hydropower = self.timeTokenizer_hydropower(hydropower_x,te,mask)  # TODO:暂时删除。（lhc）
+            time_tokens_idx = st_embedding.shape[1]
+            st_embedding = torch.concat([time_tokens_interval_flow,st_embedding],dim=1)
+
+        if prompt_prefix is not None:
+            prompt_len,_ = prompt_prefix.shape
+            prompt_embedding = self.basemodel.getembedding(prompt_prefix).view(1,prompt_len,-1)
+            prompt_embedding = prompt_embedding.repeat(B,1,1)
+            st_embedding = torch.concat([prompt_embedding,st_embedding],dim=1)
+
+        hidden_state = st_embedding  # torch.Size([64, 12+11+6+6+12, 768]) 12个气候站时间token+11个水文站空间token+6个水位站空间token+6个水电站空间token+12个水电站空间token
+        hidden_state = self.basemodel(hidden_state)  # torch.Size([64, 12+11+6+6+12, 768])
+
+        # ----------------------------------------------------------
+        if self.args.token_rearrange and use_grid_data_num != 0:
+            interleaved_token_num = interleaved_count
+            spatial_prefix_len = hidden_state.shape[1] - spatial_token.shape[1]
+            interleaved_start = spatial_prefix_len + fixed_node_num
+            station_states = []
+            for i in range(interleaved_start, hidden_state.shape[1], interleaved_token_num):
+                station_states.append(hidden_state[:, i:i + interleaved_token_num, :].mean(dim=1, keepdim=True))
+            s_state = torch.concat(station_states, dim=1)
+        else:
+            s_state = hidden_state[:,-s_num:,:]  # torch.Size([64, 12, 768])  选取水电站空间token的输出结果
+        # ----------------------------------------------------------
+
+        if self.use_sandglassAttn:
+            s_state = self.sandglassAttn.decode(s_state,spatial_token) 
+
+        # ----------------------------------------------------------
+        if self.args.token_rearrange and use_grid_data_num != 0:
+            # 交错顺序 [ERA5, hourly_cldas, flow, EC, hourly_flow] 中, flow 索引 = use_grid_data_num - EC_runoff
+            # (hourly_flow 在 EC 之后, 不影响 flow 索引: cldas激活 3-1=2; 未激活 2-1=1, 自动回退)
+            interval_flow_offset = use_grid_data_num - self.args.EC_runoff
+            s_res_state_list = []
+            # 在中间维度上循环，按位置交替拼接
+            for i in range(fixed_node_num + interval_flow_offset, spatial_token.shape[1], interleaved_count):
+                s_res_state_list.append(spatial_token[:, i:i + 1, :])
+                
+            s_res_state = torch.concat(s_res_state_list, dim=1)
+            s_state += s_res_state
+        else:
+            s_state += spatial_token[:,-token_interval_flow_idx:,:]  # torch.Size([64, 12, 768]) 水电站空间token+空间token的输出结果（残差）
+        # ----------------------------------------------------------
+
+        if self.topological_sort_node:
+            s_state = s_state[:,self.node_order_rev,:]  # torch.Size([64, 12, 768])
+
+        if self.use_timetoken:  # 只使用了水电站时间趋势token（grad token）
+            t_state = hidden_state[:,-time_tokens_idx-1:-time_tokens_idx,:]
+            # t_state += time_tokens_hydropower[:,-1:,:]  # torch.Size([64, 1, 768])  # TODO:暂时删除。（lhc）
+            # t_state += time_tokens_interval_flow[:,-1:,:]  # torch.Size([64, 1, 768])
+            s_state += t_state
+        
+        s_state = self.layer_norm(s_state)
+
+        out = self.out_mlp(s_state)
+
+        return out, other_loss
+
+    def grad_state_dict(self):
+        params_to_save = filter(lambda p: p[1].requires_grad, self.named_parameters())
+        save_list = [p[0] for p in params_to_save]
+        return  {name: param.detach() for name, param in self.state_dict().items() if name in save_list}
+        
+    
+    def save(self, path:str):
+        
+        selected_state_dict = self.grad_state_dict()
+        torch.save(selected_state_dict, path)
+    
+    def load(self, path:str):
+
+        loaded_params = torch.load(path)
+        # 过滤掉形状不匹配的参数 (如 grid_num 变化导致 mlp_n 尺寸不同), 这些层将保持随机初始化
+        model_state = self.state_dict()
+        filtered_params = {}
+        skipped = []
+        for k, v in loaded_params.items():
+            if k in model_state and model_state[k].shape != v.shape:
+                print(f"[load] 跳过形状不匹配的参数: {k} "
+                      f"(checkpoint {v.shape} vs model {model_state[k].shape}), 将随机初始化")
+                skipped.append(k)
+            else:
+                filtered_params[k] = v
+        if skipped:
+            print(f"[load] 共跳过 {len(skipped)} 个不匹配参数, 其余 {len(filtered_params)} 个正常加载")
+        self.load_state_dict(filtered_params, strict=False)
+    
+    def params_num(self):
+        total_params = sum(p.numel() for p in self.parameters())
+        total_params += sum(p.numel() for p in self.buffers())
+        
+        total_trainable_params = sum(
+            p.numel() for p in self.parameters() if p.requires_grad)
+        
+        return total_params, total_trainable_params
+
+    def setadj(self,adj_mx,dis_mx):
+
+        self.adj_mx = torch.tensor(adj_mx).cuda()
+        self.dis_mx = torch.tensor(dis_mx).cuda()
+        self.d_mx = self.adj_mx.sum(dim=1)
+        N = self.adj_mx.shape[0]
+        self.alpha = torch.tensor([1.05] * N).cuda() + torch.softmax(self.d_mx,dim=0)*5 
+        self.node_order,self.node_order_rev = topological_sort(adj_mx)
+
+
+# class TimeSeriesPatchEncoder(nn.Module):
+#     def __init__(self, patch_len=3, hidden_dim=768):
+#         """
+#         Args:
+#             patch_len: 每个patch包含的时间步数
+#             hidden_dim: 最终输出的token维度
+#         """
+#         super().__init__()
+#         self.patch_len = patch_len
+        
+#         # Patch编码的MLP (将patch_len个时间步映射到1个值)
+#         self.patch_mlp = nn.Sequential(
+#             nn.Linear(patch_len, 32),
+#             nn.ReLU(),
+#             nn.Linear(32, 1)
+#         )
+        
+#         # 语义Token编码的MLP (将patch编码后的特征映射到hidden_dim维)
+#         self.token_mlp = nn.Sequential(
+#             nn.Linear(1, 128),
+#             nn.ReLU(),
+#             nn.Linear(128, hidden_dim)
+#         )
+    
+#     def forward(self, x):
+#         """
+#         Args:
+#             x: 输入张量，形状为 [batch_size, num_nodes, timesteps]
+        
+#         Returns:
+#             输出张量，形状为 [batch_size, num_nodes, hidden_dim]
+#         """
+#         batch_size, num_nodes, timesteps = x.shape
+        
+#         # 1. 检查时间步数是否能被patch_len整除
+#         if timesteps % self.patch_len != 0:
+#             raise ValueError(f"Timesteps ({timesteps}) must be divisible by patch_len ({self.patch_len})")
+        
+#         # 2. Patch化处理
+#         # 先将输入reshape为 [batch_size, num_nodes, num_patches, patch_len]
+#         num_patches = timesteps // self.patch_len
+#         x = x.view(batch_size, num_nodes, num_patches, self.patch_len)
+        
+#         # 3. 对每个patch应用MLP
+#         # 先将输入reshape为 [batch_size * num_nodes * num_patches, patch_len]
+#         x = x.reshape(-1, self.patch_len)
+#         x = self.patch_mlp(x)  # [batch_size * num_nodes * num_patches, 1]
+        
+#         # 4. 恢复原始形状 [batch_size, num_nodes, num_patches]
+#         x = x.view(batch_size, num_nodes, num_patches)
+        
+#         # 5. 语义Token编码
+#         # 先将输入reshape为 [batch_size * num_nodes * num_patches, 1]
+#         x = x.reshape(-1, 1)
+#         x = self.token_mlp(x)  # [batch_size * num_nodes * num_patches, hidden_dim]
+        
+#         # 6. 恢复原始形状 [batch_size, num_nodes, hidden_dim]
+#         # 这里我们对所有patch的输出取平均，得到每个节点的最终表示
+#         x = x.view(batch_size, num_nodes, num_patches, -1)
+#         x = x.mean(dim=2)  # [batch_size, num_nodes, hidden_dim]
+        
+#         return x
+
+
