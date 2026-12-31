@@ -1,0 +1,73 @@
+import os
+import pandas as pd
+from openpyxl import load_workbook
+from datetime import datetime, timedelta
+from pathlib import Path
+
+if __name__ == '__main__':
+    result_dir = Path('/home/maoganquan/lvhaochen/chengjinjun/260806-峰值样本均衡/data/精度对比')
+    results = result_dir.glob('*.xlsx')
+    all_dfs = []
+
+    for result in results:
+        model_name = result.name.replace('洪水过程日流量预测精度', '').replace('.xlsx','').replace('-','').replace('_','')
+        # print(model_name)
+        with pd.ExcelFile(result.absolute()) as xls: 
+            sheet_names = xls.sheet_names
+            # print(sheet_names)
+            for sheet_name in sheet_names: 
+                df = pd.read_excel(xls, sheet_name=sheet_name)
+                df['模型'] = model_name
+                df['站点'] = sheet_name
+                # print(df)
+                all_dfs.append(df)
+    df = pd.concat(all_dfs, ignore_index= True)
+    cols = ['站点', '模型'] + [col for col in df.columns if col not in ['站点', '模型']]
+    df = df[cols]
+
+    with pd.ExcelWriter(result_dir/'汇总/汇总.xlsx',engine='openpyxl') as writer:
+        df.to_excel(writer, index=False)
+
+    # ==================== 核心修改：基于流量总量的加权计算 ====================
+
+    # 1. 全局总榜（直接按模型求和，并就地计算精度，完美规避错位和警告）
+    global_summary = df.groupby('模型').agg(
+        ai_pred_sum=('AI 大模型预测流量 (m3/s)', 'sum'),
+        phy_pred_sum=('机理模型预测流量 (m3/s)', 'sum'),
+        true_sum=('实测流量 (m3/s)', 'sum'),
+        ai_err_sum=('AI 大模型预测流量 (m3/s)', lambda x: (x - df.loc[x.index, '实测流量 (m3/s)']).abs().sum()),
+        phy_err_sum=('机理模型预测流量 (m3/s)', lambda x: (x - df.loc[x.index, '实测流量 (m3/s)']).abs().sum())
+    ).reset_index()
+
+    # 向量化计算全局精度与提升
+    global_summary['AI 大模型精度 (%)'] = (1 - (global_summary['ai_err_sum'] / global_summary['true_sum'])) * 100
+    global_summary['机理模型精度 (%)'] = (1 - (global_summary['phy_err_sum'] / global_summary['true_sum'])) * 100
+    global_summary['相比提升 (%)'] = global_summary['AI 大模型精度 (%)'] - global_summary['机理模型精度 (%)']
+
+    # 筛选并排序所需列
+    global_summary = global_summary[['模型', 'AI 大模型精度 (%)', '机理模型精度 (%)', '相比提升 (%)']].sort_values(by='AI 大模型精度 (%)', ascending=False)
+    print(global_summary)
+
+    # 2. 分站点榜（按站点和模型分组，同理处理）
+    station_summary = df.groupby(['站点', '模型']).agg(
+        ai_pred_sum=('AI 大模型预测流量 (m3/s)', 'sum'),
+        phy_pred_sum=('机理模型预测流量 (m3/s)', 'sum'),
+        true_sum=('实测流量 (m3/s)', 'sum'),
+        ai_err_sum=('AI 大模型预测流量 (m3/s)', lambda x: (x - df.loc[x.index, '实测流量 (m3/s)']).abs().sum()),
+        phy_err_sum=('机理模型预测流量 (m3/s)', lambda x: (x - df.loc[x.index, '实测流量 (m3/s)']).abs().sum())
+    ).reset_index()
+
+    # 向量化计算分站点精度与提升
+    station_summary['AI 大模型精度 (%)'] = (1 - (station_summary['ai_err_sum'] / station_summary['true_sum'])) * 100
+    station_summary['机理模型精度 (%)'] = (1 - (station_summary['phy_err_sum'] / station_summary['true_sum'])) * 100
+    station_summary['相比提升 (%)'] = station_summary['AI 大模型精度 (%)'] - station_summary['机理模型精度 (%)']
+
+    # 筛选并排序所需列
+    station_summary = station_summary[['站点', '模型', 'AI 大模型精度 (%)', '机理模型精度 (%)', '相比提升 (%)']].sort_values(by=['站点', '相比提升 (%)'], ascending=[True, False])
+
+    print('\n=== 分站点排名 ===')
+    print(station_summary.to_string(index=False))
+
+    with pd.ExcelWriter(result_dir/'汇总'/'汇总.xlsx', engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
+        global_summary.to_excel(writer, sheet_name='全局排名', index=False)
+        station_summary.to_excel(writer, sheet_name='分站点排名', index=False)
